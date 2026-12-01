@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Pabellón de Lota · Prueba 3D</title>
+<style>
+  html,body{margin:0;height:100%;background:#14161a;color:#e8e8e8;font-family:system-ui,sans-serif;overflow:hidden}
+  canvas{display:block;touch-action:none}
+  #load{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#14161a;z-index:5}
+  #bar{width:220px;height:4px;background:#2a2d33}#fill{height:100%;width:0;background:#e8e8e8}
+  #ui{position:fixed;top:12px;left:12px;display:flex;gap:8px;z-index:3}
+  button{background:#e8e8e8;color:#14161a;border:0;padding:8px 12px;font:600 13px system-ui;cursor:pointer}
+  #stats{position:fixed;bottom:12px;left:12px;font:12px ui-monospace,monospace;opacity:.7;z-index:3}
+  #hint{position:fixed;bottom:12px;right:12px;font-size:12px;opacity:.7;text-align:right;z-index:3}
+  #joy{position:fixed;left:24px;bottom:56px;width:110px;height:110px;border:1px solid #fff5;border-radius:50%;display:none;z-index:3}
+  #knob{position:absolute;left:35px;top:35px;width:40px;height:40px;border-radius:50%;background:#fff6}
+</style>
+</head>
+<body>
+<div id="load"><div>Cargando pabellón…</div><div id="bar"><div id="fill"></div></div></div>
+<div id="ui"><button id="mode">Modo recorrido</button><button id="reset">Reiniciar vista</button></div>
+<div id="stats"></div>
+<div id="hint"></div>
+<div id="joy"><div id="knob"></div></div>
+<script type="importmap">{"imports":{"three":"./libs/three.module.js"}}</script>
+<script type="module" src="./main.js"></script>
+</body>
+</html>
