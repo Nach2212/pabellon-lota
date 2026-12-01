@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from './libs/OrbitControls.js';
 import { GLTFLoader } from './libs/GLTFLoader.js';
+import { texturizar } from './texturas.js';
 
-const MODEL = './modelo/pabellon.glb';
 // El GLB trae escala 0.227 en el nodo raíz; 1/0.227 devuelve las unidades originales (supuestas metros).
 // Si el pabellón se ve muy grande/chico, ajusta este número.
 const MODEL_SCALE = 1 / 0.22698;
+const EYE = 1.6;          // altura de los ojos
 const $ = id => document.getElementById(id);
 const touch = matchMedia('(pointer:coarse)').matches;
 
@@ -13,123 +14,251 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-document.body.appendChild(renderer.domElement);
+const dom = renderer.domElement;
+document.body.appendChild(dom);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x9fb4c7);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x666677, 0.9));
-const sun = new THREE.DirectionalLight(0xffffff, 1.3);
+scene.background = new THREE.Color(0xa9bfd1);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x70706a, 1.0));
+const sun = new THREE.DirectionalLight(0xfff4e0, 1.5);
 sun.position.set(10, 20, 8);
 scene.add(sun);
 
-const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 500);
-const orbit = new OrbitControls(camera, renderer.domElement);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 600);
+const orbit = new OrbitControls(camera, dom);
 orbit.enableDamping = true;
+orbit.minDistance = 0.5;
 
-let model, box, size, center, home;
+let model, box, size, center;
 let mode = 'orbit';
-const floorRay = new THREE.Raycaster();
+let yaw = 0, pitch = 0;
+let glide = null, orbitTween = null;
+const ray = new THREE.Raycaster();
+const isGlass = o => { const m = Array.isArray(o.material) ? o.material[0] : o.material; return !!(m && m.transparent); };
+const pick = (r) => r.intersectObject(model, true).filter(h => !isGlass(h.object));
 
-new GLTFLoader().load(MODEL, gltf => {
+let toastTimer;
+function toast(t) { const el = $('toast'); el.textContent = t; el.style.opacity = 1; clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, 4500); }
+
+// ---------- carga ----------
+async function cargarBuffer() {
+  $('fill').style.width = '35%';
+  let res = await fetch('./modelo/pabellon.glb').catch(() => null);
+  if (res && res.ok) { const b = await res.arrayBuffer(); $('fill').style.width = '80%'; return b; }
+  // alternativa: modelo como texto base64 (cuando el hosting no sirve .glb)
+  res = await fetch('./modelo/pabellon.b64.txt');
+  if (!res.ok) throw new Error('no se encontró el modelo');
+  const bin = atob(await res.text());
+  const buf = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+  $('fill').style.width = '80%';
+  return buf.buffer;
+}
+
+cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf, '', ok, fail))).then(gltf => {
   model = gltf.scene;
   model.scale.setScalar(MODEL_SCALE);
   model.updateMatrixWorld(true);
+  texturizar(model);
   scene.add(model);
   box = new THREE.Box3().setFromObject(model);
   size = box.getSize(new THREE.Vector3());
   center = box.getCenter(new THREE.Vector3());
+  // piso de referencia para que no flote en el vacío
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(300, 48), new THREE.MeshBasicMaterial({ color: 0x8c9a78 }));
+  ground.rotation.x = -Math.PI / 2; ground.position.set(center.x, box.min.y - 0.05, center.z);
+  scene.add(ground);
   resetView();
   $('load').style.display = 'none';
-  const tris = (() => { let n = 0; model.traverse(o => { if (o.isMesh) n += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; }); return Math.round(n); })();
-  window.__info = { tris, size: size.toArray().map(v => +v.toFixed(2)) };
-  setMode('orbit');
-}, e => { if (e.total) $('fill').style.width = (e.loaded / e.total * 100) + '%'; },
-err => { $('load').textContent = 'Error cargando el modelo: ' + err.message; });
+  let tris = 0; model.traverse(o => { if (o.isMesh) tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; });
+  window.__info = { tris: Math.round(tris), size: size.toArray().map(v => +v.toFixed(2)) };
+  toast(touch ? 'Gira con el dedo · toca dos veces un lugar para acercarte' : 'Arrastra para girar · doble clic para acercarte');
+}).catch(err => { $('load').textContent = 'Error cargando el modelo: ' + err.message; });
 
 function resetView() {
+  camera.fov = 60; camera.updateProjectionMatrix();
   const d = Math.max(size.x, size.y, size.z) * 1.4;
   camera.position.set(center.x + d * 0.7, center.y + d * 0.5, center.z + d * 0.7);
   orbit.target.copy(center);
   orbit.update();
 }
-$('reset').onclick = () => { setMode('orbit'); resetView(); };
+$('reset').onclick = () => { glide = null; if (mode !== 'orbit') setMode('orbit'); else resetView(); };
 $('mode').onclick = () => setMode(mode === 'orbit' ? 'walk' : 'orbit');
 
-// --- modo recorrido (primera persona) ---
+// ---------- modo recorrido ----------
+function groundAt(x, z, fromY) {
+  ray.set(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0)); ray.far = Infinity;
+  const h = pick(ray)[0];
+  return h ? h.point.y : null;
+}
+
+function spawn() {
+  // busca un punto al aire libre (nada encima) sobre el piso exterior, lo más cerca posible del frente del terreno
+  const half = size.x / 2;
+  for (let z = box.max.z; z > center.z; z -= 1) {
+    for (let k = 0; k <= half; k += 1) {
+      for (const sgn of (k === 0 ? [1] : [1, -1])) {
+        const x = center.x + sgn * k;
+        ray.set(new THREE.Vector3(x, box.max.y + 2, z), new THREE.Vector3(0, -1, 0)); ray.far = Infinity;
+        const h = pick(ray)[0];
+        if (h && h.point.y < box.min.y + 1.5) {
+          camera.position.set(x, h.point.y + EYE, z);
+          const dx = center.x - x, dz = center.z - z;
+          yaw = Math.atan2(-dx, -dz); pitch = 0; applyLook(); return;
+        }
+      }
+    }
+  }
+  const g = groundAt(center.x, center.z, box.max.y + 2);
+  camera.position.set(center.x, (g ?? box.min.y) + EYE, center.z); yaw = 0; pitch = 0; applyLook();
+}
+function applyLook() { camera.rotation.set(pitch, yaw, 0, 'YXZ'); }
+
+function setMode(m) {
+  if (!model) return;
+  const prev = mode; mode = m; glide = null; orbitTween = null;
+  orbit.enabled = m === 'orbit';
+  $('mode').textContent = m === 'orbit' ? 'Recorrido' : 'Vista exterior';
+  if (m === 'walk') {
+    camera.fov = 70; camera.updateProjectionMatrix();
+    spawn();
+    toast(touch ? 'Toca el piso o una pared para caminar hasta ahí · arrastra para mirar' : 'Clic en el piso o pared para caminar · WASD también · arrastra para mirar');
+  } else if (prev === 'walk') resetView();
+}
+
+// ir hacia un punto (la cámara se desliza)
+const marker = new THREE.Mesh(new THREE.RingGeometry(0.14, 0.22, 32).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthTest: false }));
+marker.renderOrder = 10; marker.visible = false; scene.add(marker);
+
+function glideTo(x, y, z, lookAt) {
+  const from = camera.position.clone(), to = new THREE.Vector3(x, y, z);
+  const dist = from.distanceTo(to);
+  let yawTo = null;
+  if (lookAt) { const dx = lookAt.x - x, dz = lookAt.z - z; yawTo = Math.atan2(-dx, -dz); }
+  glide = { from, to, t: 0, dur: Math.min(3, Math.max(0.5, dist / 3)), yaw0: yaw, yawTo, pitch0: pitch };
+  marker.position.set(x, y - EYE + 0.03, z); marker.visible = true;
+}
+const angDiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
+
+function onTapWalk(cx, cy) {
+  const ndc = new THREE.Vector2(cx / innerWidth * 2 - 1, -(cy / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera); ray.far = Infinity;
+  const h = pick(ray)[0];
+  if (!h || !h.face) return;
+  const n = h.face.normal.clone().transformDirection(h.object.matrixWorld);
+  if (n.y < -0.6) return;                 // techos / parte de abajo
+  if (n.y > 0.6) { glideTo(h.point.x, h.point.y + EYE, h.point.z, null); return; }   // piso
+  // pared o puerta: te paras 2 m al frente mirándola
+  n.y = 0; n.normalize();
+  const px = h.point.x + n.x * 2.0, pz = h.point.z + n.z * 2.0;
+  const gy = groundAt(px, pz, h.point.y + 0.3);
+  if (gy === null || h.point.y - gy > 5) return;
+  glideTo(px, gy + EYE, pz, h.point);
+}
+
+function focusOn(point) {
+  const nd = Math.max(1.5, camera.position.distanceTo(point) * 0.4);
+  const dir = camera.position.clone().sub(point).normalize();
+  orbitTween = { t: 0, fromT: orbit.target.clone(), toT: point.clone(), fromP: camera.position.clone(), toP: point.clone().addScaledVector(dir, nd) };
+}
+function onDoubleTapOrbit(cx, cy) {
+  const ndc = new THREE.Vector2(cx / innerWidth * 2 - 1, -(cy / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera); ray.far = Infinity;
+  const h = pick(ray)[0]; if (h) focusOn(h.point);
+}
+
+// ---------- gestos (toque y mouse) ----------
+const ptrs = new Map();
+let pinch0 = null, lastTap = { t: 0, x: 0, y: 0 };
+dom.addEventListener('pointerdown', e => {
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: e.timeStamp, moved: false });
+  try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+  if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = { d: Math.hypot(a.x - b.x, a.y - b.y), fov: camera.fov }; }
+  if (glide) glide.yawTo = null;
+});
+dom.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (Math.hypot(p.x - p.sx, p.y - p.sy) > 8) p.moved = true;
+  if (mode !== 'walk') return;
+  if (ptrs.size === 2 && pinch0) {
+    for (const q of ptrs.values()) q.moved = true;
+    const [a, b] = [...ptrs.values()];
+    camera.fov = THREE.MathUtils.clamp(pinch0.fov * pinch0.d / Math.max(20, Math.hypot(a.x - b.x, a.y - b.y)), 35, 90);
+    camera.updateProjectionMatrix();
+  } else if (ptrs.size === 1 && p.moved) {
+    // arrastrar = "agarrar" el panorama: el dedo a la derecha gira la vista a la izquierda
+    yaw += dx * 0.005; pitch = THREE.MathUtils.clamp(pitch + dy * 0.005, -1.3, 1.3);
+    if (glide) glide.yawTo = null;
+    applyLook();
+  }
+});
+const endPtr = e => {
+  const p = ptrs.get(e.pointerId); if (!p) return;
+  ptrs.delete(e.pointerId); if (ptrs.size < 2) pinch0 = null;
+  if (e.type === 'pointercancel' || p.moved || e.timeStamp - p.t > 450 || !model) return;
+  if (mode === 'walk') onTapWalk(p.x, p.y);
+  else {
+    const now = e.timeStamp;
+    if (now - lastTap.t < 400 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30) { onDoubleTapOrbit(p.x, p.y); lastTap.t = 0; }
+    else lastTap = { t: now, x: p.x, y: p.y };
+  }
+};
+dom.addEventListener('pointerup', endPtr);
+dom.addEventListener('pointercancel', endPtr);
+
+// teclado (PC)
 const keys = {};
-let yaw = 0, pitch = 0, stick = { x: 0, y: 0 };
-const EYE = 1.6;
 addEventListener('keydown', e => keys[e.code] = true);
 addEventListener('keyup', e => keys[e.code] = false);
 
-function groundAt(x, z, fromY) {
-  floorRay.set(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
-  const hit = floorRay.intersectObject(model, true)[0];
-  return hit ? hit.point.y : null;
+function walkKeys(dt) {
+  const f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  const s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  if (!f && !s) return;
+  glide = null; marker.visible = false;
+  const sp = (keys.ShiftLeft ? 4.5 : 2.2) * dt;
+  const dir = new THREE.Vector3(-Math.sin(yaw) * f + Math.cos(yaw) * s, 0, -Math.cos(yaw) * f - Math.sin(yaw) * s).normalize();
+  ray.set(new THREE.Vector3(camera.position.x, camera.position.y - 0.6, camera.position.z), dir); ray.far = 0.5;
+  if (pick(ray).length) return;                           // pared adelante
+  const nx = camera.position.x + dir.x * sp, nz = camera.position.z + dir.z * sp;
+  const feet = camera.position.y - EYE;
+  const g = groundAt(nx, nz, feet + 0.6);
+  if (g === null || feet - g > 1.0) return;               // sin piso / caída muy grande
+  camera.position.set(nx, g + EYE, nz);
 }
 
-function setMode(m) {
-  mode = m;
-  orbit.enabled = m === 'orbit';
-  $('mode').textContent = m === 'orbit' ? 'Modo recorrido' : 'Vista exterior';
-  $('joy').style.display = m === 'walk' && touch ? 'block' : 'none';
-  $('hint').textContent = m === 'walk' ? (touch ? 'Joystick para moverte · arrastra para mirar' : 'WASD / flechas para moverte · arrastra para mirar · Shift corre') : 'Arrastra para rotar · rueda para zoom';
-  if (m === 'walk') {
-    // arranca en el borde del terreno mirando hacia el centro
-    const x = center.x, z = box.max.z - size.z * 0.06;
-    floorRay.set(new THREE.Vector3(x, box.max.y + 1, z), new THREE.Vector3(0, -1, 0));
-    const hits = floorRay.intersectObject(model, true);
-    const g = hits.length ? hits[hits.length - 1].point.y : box.min.y;
-    camera.position.set(x, g + EYE, z);
-    yaw = 0; pitch = 0;
-    camera.rotation.set(0, 0, 0, 'YXZ');
-  }
-}
-
-let drag = null;
-renderer.domElement.addEventListener('pointerdown', e => { if (mode === 'walk') drag = { x: e.clientX, y: e.clientY }; });
-addEventListener('pointerup', () => drag = null);
-addEventListener('pointermove', e => {
-  if (!drag || mode !== 'walk') return;
-  yaw -= (e.clientX - drag.x) * 0.004;
-  pitch = Math.max(-1.3, Math.min(1.3, pitch - (e.clientY - drag.y) * 0.004));
-  drag = { x: e.clientX, y: e.clientY };
-});
-
-// joystick táctil
-const joy = $('joy'), knob = $('knob');
-joy.addEventListener('pointerdown', e => { joy.setPointerCapture(e.pointerId); e.stopPropagation(); });
-joy.addEventListener('pointermove', e => {
-  if (!joy.hasPointerCapture(e.pointerId)) return;
-  const r = joy.getBoundingClientRect();
-  let dx = (e.clientX - r.left - r.width / 2) / 55, dy = (e.clientY - r.top - r.height / 2) / 55;
-  const l = Math.hypot(dx, dy); if (l > 1) { dx /= l; dy /= l; }
-  stick = { x: dx, y: dy };
-  knob.style.transform = `translate(${dx * 35}px,${dy * 35}px)`;
-});
-const joyEnd = () => { stick = { x: 0, y: 0 }; knob.style.transform = ''; };
-joy.addEventListener('pointerup', joyEnd); joy.addEventListener('pointercancel', joyEnd);
-
+// ---------- loop ----------
 const clock = new THREE.Clock();
 let frames = 0, acc = 0;
 function tick() {
   requestAnimationFrame(tick);
   const dt = Math.min(clock.getDelta(), 0.1);
   if (model && mode === 'walk') {
-    const speed = (keys.ShiftLeft ? 4.5 : 2.2) * dt;
-    let f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0) - stick.y;
-    let s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0) + stick.x;
-    const nx = camera.position.x + (-Math.sin(yaw) * f + Math.cos(yaw) * s) * speed;
-    const nz = camera.position.z + (-Math.cos(yaw) * f - Math.sin(yaw) * s) * speed;
-    const g = groundAt(nx, nz, camera.position.y + 0.5);
-    if (g !== null && Math.abs((g + EYE) - camera.position.y) < 0.6) {
-      camera.position.set(nx, g + EYE, nz);
+    if (glide) {
+      glide.t = Math.min(1, glide.t + dt / glide.dur);
+      const e = glide.t * glide.t * (3 - 2 * glide.t);
+      camera.position.lerpVectors(glide.from, glide.to, e);
+      if (glide.yawTo !== null) { yaw = glide.yaw0 + angDiff(glide.yaw0, glide.yawTo) * e; pitch = glide.pitch0 * (1 - e); applyLook(); }
+      if (glide.t >= 1) { glide = null; marker.visible = false; }
     }
-    camera.rotation.set(pitch, yaw, 0, 'YXZ');
-  } else orbit.update();
+    if (marker.visible) marker.material.opacity = 0.5 + 0.4 * Math.sin(performance.now() / 150);
+    walkKeys(dt);
+  } else {
+    if (orbitTween) {
+      orbitTween.t = Math.min(1, orbitTween.t + dt / 0.7);
+      const e = orbitTween.t * orbitTween.t * (3 - 2 * orbitTween.t);
+      orbit.target.lerpVectors(orbitTween.fromT, orbitTween.toT, e);
+      camera.position.lerpVectors(orbitTween.fromP, orbitTween.toP, e);
+      if (orbitTween.t >= 1) orbitTween = null;
+    }
+    orbit.update();
+  }
   renderer.render(scene, camera);
   frames++; acc += dt;
   if (acc >= 1) { $('stats').textContent = `${Math.round(frames / acc)} fps` + (window.__info ? ` · ${window.__info.tris.toLocaleString('es-CL')} triángulos` : ''); frames = 0; acc = 0; }
 }
 tick();
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+window.__dbg = { dbl: onDoubleTapOrbit, get tw() { return !!orbitTween; }, get lt() { return lastTap; }, camera, get box() { return [box.min.toArray(), box.max.toArray()]; }, get mode() { return mode; } };
