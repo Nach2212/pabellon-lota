@@ -7,7 +7,7 @@ const TIPO_A = ['Group34', 'Group41', 'Group48', 'Group55'];
 const TIPO_B = ['Group62', 'Group71', 'Group113', 'Group121', 'Group89'];
 const ABIERTA = Math.PI * 0.5;
 
-export function crearPuertas(model, scene, colliders) {
+export function crearPuertas(model, scene, colliders, { abiertas = false } = {}) {
   model.updateMatrixWorld(true);
   const puertas = [];
   const add = (leaf, hinge) => {
@@ -23,7 +23,7 @@ export function crearPuertas(model, scene, colliders) {
     const pivot = new THREE.Object3D();
     pivot.position.copy(h); scene.add(pivot); pivot.updateMatrixWorld(true);
     pivot.attach(leaf);
-    colliders.push(pivot);
+    if (!abiertas) colliders.push(pivot);   // abiertas: sin colisión, para no estorbar el paso
     const d = { pivot, hinge: h.clone(), center: c.clone(), n, base: b.min.y, ang: 0, target: 0, hold: false, i: puertas.length };
     pivot.userData.door = d;
     puertas.push(d);
@@ -57,6 +57,7 @@ export function crearPuertas(model, scene, colliders) {
   function toggle(d, desde) { if (d.target === 0) abrir(d, desde); else cerrar(d); d.hold = true; }
 
   function update(camPos, dt) {
+    if (abiertas) return;
     for (const d of puertas) {
       const dx = camPos.x - d.center.x, dz = camPos.z - d.center.z;
       const dist = Math.hypot(dx, dz), dy = Math.abs(camPos.y - 1.6 - d.base);
@@ -68,6 +69,14 @@ export function crearPuertas(model, scene, colliders) {
       if (Math.abs(d.target - d.ang) <= Math.abs(k)) d.ang = d.target; else d.ang += k;
       d.pivot.rotation.y = d.ang;
       d.pivot.updateMatrixWorld(true);
+    }
+  }
+  if (abiertas) {
+    // todas abiertas de forma permanente (se abren hacia el lado opuesto al centro del edificio)
+    const bb = new THREE.Box3().setFromObject(model), cc = bb.getCenter(new THREE.Vector3());
+    for (const d of puertas) {
+      abrir(d, cc); d.ang = d.target; d.hold = true;
+      d.pivot.rotation.y = d.ang; d.pivot.updateMatrixWorld(true);
     }
   }
   return { puertas, update, toggle };

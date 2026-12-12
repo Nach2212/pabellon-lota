@@ -7,7 +7,10 @@ import { crearPuertas } from './puertas.js';
 // El GLB trae escala 0.227 en el nodo raíz; 1/0.227 devuelve las unidades originales (supuestas metros).
 // Si el pabellón se ve muy grande/chico, ajusta este número.
 const MODEL_SCALE = 1 / 0.22698;
-const EYE = 1.6;          // altura de los ojos
+const EYE = 1.6;            // altura de los ojos
+const VEL = 2.6;            // m/s con el joystick al máximo
+const VEL_LIBRE = 4.0;      // m/s en modo libre
+const MIRAR = 0.005;        // sensibilidad al arrastrar para mirar (rad/px)
 const $ = id => document.getElementById(id);
 const touch = matchMedia('(pointer:coarse)').matches;
 
@@ -17,6 +20,7 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 const dom = renderer.domElement;
 document.body.appendChild(dom);
+dom.addEventListener('contextmenu', e => e.preventDefault());
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xa9bfd1);
@@ -34,13 +38,14 @@ let model, box, size, center, doors;
 const colliders = [];
 let mode = 'orbit';
 let yaw = 0, pitch = 0;
+let libre = false;                   // modo libre: sin colisiones y se puede volar
 let glide = null, orbitTween = null;
 const ray = new THREE.Raycaster();
 const isGlass = o => { const m = Array.isArray(o.material) ? o.material[0] : o.material; return !!(m && m.transparent); };
-const pick = (r) => r.intersectObjects(colliders, true).filter(h => !isGlass(h.object));
+const pick = r => r.intersectObjects(colliders, true).filter(h => !isGlass(h.object));
 
 let toastTimer;
-function toast(t) { const el = $('toast'); el.textContent = t; el.style.opacity = 1; clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, 4500); }
+function toast(t) { const el = $('toast'); el.textContent = t; el.style.opacity = 1; clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, 5000); }
 
 // ---------- carga ----------
 async function cargarBuffer() {
@@ -64,7 +69,7 @@ cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf,
   texturizar(model);
   scene.add(model);
   colliders.push(model);
-  doors = crearPuertas(model, scene, colliders);
+  doors = crearPuertas(model, scene, colliders, { abiertas: true });   // puertas siempre abiertas y sin colisión
   box = new THREE.Box3().setFromObject(model);
   size = box.getSize(new THREE.Vector3());
   center = box.getCenter(new THREE.Vector3());
@@ -74,9 +79,10 @@ cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf,
   scene.add(ground);
   resetView();
   $('load').style.display = 'none';
-  let tris = 0; colliders.forEach(c => c.traverse(o => { if (o.isMesh) tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; }));
+  let tris = 0;
+  scene.traverse(o => { if (o.isMesh && o !== ground) tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; });
   window.__info = { tris: Math.round(tris), size: size.toArray().map(v => +v.toFixed(2)) };
-  toast(touch ? 'Gira con el dedo · toca dos veces un lugar para acercarte' : 'Arrastra para girar · doble clic para acercarte');
+  toast(touch ? 'Gira con el dedo · doble toque en un lugar para acercarte · "Recorrido" para entrar' : 'Arrastra para girar · doble clic para acercarte');
 }).catch(err => { $('load').textContent = 'Error cargando el modelo: ' + err.message; });
 
 function resetView() {
@@ -88,6 +94,7 @@ function resetView() {
 }
 $('reset').onclick = () => { glide = null; if (mode !== 'orbit') setMode('orbit'); else resetView(); };
 $('mode').onclick = () => setMode(mode === 'orbit' ? 'walk' : 'orbit');
+$('libre').onclick = () => setLibre(!libre);
 
 // ---------- modo recorrido ----------
 function groundAt(x, z, fromY) {
@@ -118,49 +125,42 @@ function spawn() {
 }
 function applyLook() { camera.rotation.set(pitch, yaw, 0, 'YXZ'); }
 
+function setLibre(v) {
+  libre = v; vel.set(0, 0, 0);
+  $('libre').textContent = v ? 'Modo libre: sí' : 'Modo libre: no';
+  $('libre').classList.toggle('on', v);
+  $('vert').style.display = v && mode === 'walk' ? 'flex' : 'none';
+  if (!v && model) {   // al salir del modo libre, vuelve al piso más cercano hacia abajo
+    const g = groundAt(camera.position.x, camera.position.z, camera.position.y) ?? groundAt(camera.position.x, camera.position.z, box.max.y + 2);
+    if (g !== null) camera.position.y = g + EYE;
+  }
+  if (v) toast('Modo libre: atraviesas paredes y puedes subir/bajar con ▲ ▼');
+}
+
 function setMode(m) {
   if (!model) return;
   const prev = mode; mode = m; glide = null; orbitTween = null;
   orbit.enabled = m === 'orbit';
-  $('mode').textContent = m === 'orbit' ? 'Recorrido' : 'Vista exterior';
-  $('doors').style.display = m === 'walk' ? 'inline-block' : 'none';
+  const walk = m === 'walk';
+  $('mode').textContent = walk ? 'Vista exterior' : 'Recorrido';
+  for (const id of ['doors', 'libre']) $(id).style.display = walk ? 'inline-block' : 'none';
+  $('joy').style.display = walk ? 'block' : 'none';
+  $('vert').style.display = walk && libre ? 'flex' : 'none';
   vel.set(0, 0, 0); stick.x = stick.y = 0;
-  if (m === 'walk') {
+  if (walk) {
     camera.fov = 70; camera.updateProjectionMatrix();
     spawn();
-    toast(touch ? 'Joystick: dedo en la mitad izquierda · mirar: mitad derecha · toca una puerta para abrirla' : 'WASD para moverte · arrastra para mirar · clic en una puerta para abrirla');
+    toast(touch ? 'Joystick (abajo a la izquierda) para moverte · arrastra en el resto de la pantalla para mirar' : 'WASD para moverte · arrastra para mirar · Q/E suben y bajan en modo libre');
   } else if (prev === 'walk') resetView();
 }
 
-// ir hacia un punto (la cámara se desliza)
-const marker = new THREE.Mesh(new THREE.RingGeometry(0.14, 0.22, 32).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthTest: false }));
-marker.renderOrder = 10; marker.visible = false; scene.add(marker);
-
+const angDiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
 function glideTo(x, y, z, lookAt) {
   const from = camera.position.clone(), to = new THREE.Vector3(x, y, z);
   const dist = from.distanceTo(to);
   let yawTo = null;
   if (lookAt) { const dx = lookAt.x - x, dz = lookAt.z - z; yawTo = Math.atan2(-dx, -dz); }
-  glide = { from, to, t: 0, dur: Math.min(3, Math.max(0.5, dist / 3)), yaw0: yaw, yawTo, pitch0: pitch };
-  marker.position.set(x, y - EYE + 0.03, z); marker.visible = true;
-}
-const angDiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
-
-function onTapWalk(cx, cy) {
-  const ndc = new THREE.Vector2(cx / innerWidth * 2 - 1, -(cy / innerHeight) * 2 + 1);
-  ray.setFromCamera(ndc, camera); ray.far = Infinity;
-  const h = pick(ray)[0];
-  if (!h || !h.face) return;
-  for (let o = h.object; o; o = o.parent) if (o.userData.door) { doors.toggle(o.userData.door, camera.position); return; }   // toque en una puerta
-  const n = h.face.normal.clone().transformDirection(h.object.matrixWorld);
-  if (n.y < -0.6) return;                 // techos / parte de abajo
-  if (n.y > 0.6) { glideTo(h.point.x, h.point.y + EYE, h.point.z, null); return; }   // piso
-  // pared o puerta: te paras 2 m al frente mirándola
-  n.y = 0; n.normalize();
-  const px = h.point.x + n.x * 2.0, pz = h.point.z + n.z * 2.0;
-  const gy = groundAt(px, pz, h.point.y + 0.3);
-  if (gy === null || h.point.y - gy > 5) return;
-  glideTo(px, gy + EYE, pz, h.point);
+  glide = { from, to, t: 0, dur: Math.min(2.5, Math.max(0.5, dist / 4)), yaw0: yaw, yawTo, pitch0: pitch };
 }
 
 // salta frente a la siguiente puerta (del lado más alejado del centro del edificio)
@@ -191,21 +191,33 @@ function onDoubleTapOrbit(cx, cy) {
   const h = pick(ray)[0]; if (h) focusOn(h.point);
 }
 
-// ---------- gestos (toque y mouse) ----------
-// Recorrido en celular: el dedo en la mitad izquierda es un joystick flotante (moverse),
-// el dedo en la mitad derecha mira alrededor. Toque corto: abre/cierra una puerta o camina hasta ese punto.
+// ---------- gestos ----------
+// Recorrido: joystick fijo abajo a la izquierda (moverse). Cualquier otro dedo arrastrando = mirar.
 const ptrs = new Map();
 let lastTap = { t: 0, x: 0, y: 0 };
 const stick = { x: 0, y: 0 };
 const joy = $('joy'), knob = $('knob');
-const JR = 55;   // radio del joystick (px)
+const JR = 55;      // radio del recorrido del joystick (px)
+let sube = 0;       // -1 baja, +1 sube (modo libre)
+
+function dentroJoystick(x, y) {
+  const r = joy.getBoundingClientRect();
+  return Math.hypot(x - (r.left + r.width / 2), y - (r.top + r.height / 2)) < r.width * 0.75;
+}
+function ponerStick(x, y) {
+  const r = joy.getBoundingClientRect();
+  let vx = x - (r.left + r.width / 2), vy = y - (r.top + r.height / 2);
+  const l = Math.hypot(vx, vy); if (l > JR) { vx *= JR / l; vy *= JR / l; }
+  stick.x = vx / JR; stick.y = vy / JR;
+  knob.style.transform = `translate(${vx}px,${vy}px)`;
+}
 
 dom.addEventListener('pointerdown', e => {
   let role = 'look';
-  if (mode === 'walk' && e.pointerType !== 'mouse' && e.clientX < innerWidth * 0.5 && ![...ptrs.values()].some(q => q.role === 'move')) role = 'move';
+  if (mode === 'walk' && e.pointerType !== 'mouse' && dentroJoystick(e.clientX, e.clientY) && ![...ptrs.values()].some(q => q.role === 'move')) role = 'move';
   ptrs.set(e.pointerId, { role, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: e.timeStamp, moved: false });
   try { dom.setPointerCapture(e.pointerId); } catch (_) {}
-  if (role === 'move') { joy.style.left = e.clientX - 60 + 'px'; joy.style.top = e.clientY - 60 + 'px'; }
+  if (role === 'move') { ponerStick(e.clientX, e.clientY); glide = null; }
   if (glide) glide.yawTo = null;
 });
 dom.addEventListener('pointermove', e => {
@@ -214,16 +226,10 @@ dom.addEventListener('pointermove', e => {
   p.x = e.clientX; p.y = e.clientY;
   if (Math.hypot(p.x - p.sx, p.y - p.sy) > 8) p.moved = true;
   if (mode !== 'walk') return;
-  if (p.role === 'move') {
-    if (!p.moved) return;
-    let vx = p.x - p.sx, vy = p.y - p.sy; const l = Math.hypot(vx, vy);
-    if (l > JR) { vx *= JR / l; vy *= JR / l; }
-    stick.x = vx / JR; stick.y = vy / JR;
-    glide = null; marker.visible = false;
-    joy.style.display = 'block'; knob.style.transform = `translate(${vx}px,${vy}px)`;
-  } else if (p.moved) {
+  if (p.role === 'move') { ponerStick(p.x, p.y); glide = null; }
+  else if (p.moved) {
     // arrastrar = "agarrar" el panorama: el dedo a la derecha gira la vista a la izquierda
-    yaw += dx * 0.005; pitch = THREE.MathUtils.clamp(pitch + dy * 0.005, -1.3, 1.3);
+    yaw += dx * MIRAR; pitch = THREE.MathUtils.clamp(pitch + dy * MIRAR, -1.4, 1.4);
     if (glide) glide.yawTo = null;
     applyLook();
   }
@@ -231,17 +237,22 @@ dom.addEventListener('pointermove', e => {
 const endPtr = e => {
   const p = ptrs.get(e.pointerId); if (!p) return;
   ptrs.delete(e.pointerId);
-  if (p.role === 'move') { stick.x = stick.y = 0; joy.style.display = 'none'; knob.style.transform = ''; }
-  if (e.type === 'pointercancel' || p.moved || e.timeStamp - p.t > 450 || !model) return;
-  if (mode === 'walk') onTapWalk(p.x, p.y);
-  else {
-    const now = e.timeStamp;
-    if (now - lastTap.t < 400 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30) { onDoubleTapOrbit(p.x, p.y); lastTap.t = 0; }
-    else lastTap = { t: now, x: p.x, y: p.y };
-  }
+  if (p.role === 'move') { stick.x = stick.y = 0; knob.style.transform = ''; }
+  if (mode !== 'orbit' || e.type === 'pointercancel' || p.moved || e.timeStamp - p.t > 450 || !model) return;
+  const now = e.timeStamp;
+  if (now - lastTap.t < 400 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30) { onDoubleTapOrbit(p.x, p.y); lastTap.t = 0; }
+  else lastTap = { t: now, x: p.x, y: p.y };
 };
 dom.addEventListener('pointerup', endPtr);
 dom.addEventListener('pointercancel', endPtr);
+
+// botones subir / bajar (modo libre)
+for (const [id, v] of [['up', 1], ['down', -1]]) {
+  const b = $(id);
+  b.addEventListener('pointerdown', e => { sube = v; b.setPointerCapture(e.pointerId); e.preventDefault(); });
+  const fin = () => { if (sube === v) sube = 0; };
+  b.addEventListener('pointerup', fin); b.addEventListener('pointercancel', fin);
+}
 
 // teclado (PC)
 const keys = {};
@@ -266,6 +277,7 @@ function wallHit(dir, dist) {
 }
 function moveBy(vx, vz) {
   const len = Math.hypot(vx, vz); if (len < 1e-6) return;
+  if (libre) { camera.position.x += vx; camera.position.z += vz; return; }
   _d.set(vx / len, 0, vz / len);
   for (let i = 0; i < 2; i++) {
     const hit = wallHit(_d, len + RADIO);
@@ -291,14 +303,19 @@ function walkInput(dt) {
   sx += (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
   sy += (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
   const mag = Math.min(1, Math.hypot(sx, sy));
-  if (mag > 0.01) { glide = null; marker.visible = false; }
-  const speed = (keys.ShiftLeft ? 4.5 : 3.2) * mag * (mag > 0.15 ? 1 : 0);
+  if (mag > 0.01) glide = null;
+  const dead = mag > 0.12 ? (mag - 0.12) / 0.88 : 0;  // zona muerta
+  const speed = (keys.ShiftLeft ? 1.8 : 1) * (libre ? VEL_LIBRE : VEL) * dead;
   const hyp = Math.hypot(sx, sy) || 1, f = -sy / hyp, r = sx / hyp;   // f = adelante, r = derecha
-  const tx = mag > 0.01 ? (-Math.sin(yaw) * f + Math.cos(yaw) * r) * speed : 0;
-  const tz = mag > 0.01 ? (-Math.cos(yaw) * f - Math.sin(yaw) * r) * speed : 0;
+  const tx = (-Math.sin(yaw) * f + Math.cos(yaw) * r) * speed;
+  const tz = (-Math.cos(yaw) * f - Math.sin(yaw) * r) * speed;
   const k = 1 - Math.exp(-10 * dt);                   // aceleración suave
   vel.x += (tx - vel.x) * k; vel.z += (tz - vel.z) * k;
   if (Math.hypot(vel.x, vel.z) > 0.02) moveBy(vel.x * dt, vel.z * dt);
+  if (libre) {
+    const v = sube + (keys.KeyE || keys.Space ? 1 : 0) - (keys.KeyQ ? 1 : 0);
+    camera.position.y += v * VEL_LIBRE * dt;
+  }
 }
 
 // ---------- loop ----------
@@ -313,13 +330,10 @@ function tick() {
       const e = glide.t * glide.t * (3 - 2 * glide.t);
       camera.position.lerpVectors(glide.from, glide.to, e);
       if (glide.yawTo !== null) { yaw = glide.yaw0 + angDiff(glide.yaw0, glide.yawTo) * e; pitch = glide.pitch0 * (1 - e); applyLook(); }
-      if (glide.t >= 1) { glide = null; marker.visible = false; }
+      if (glide.t >= 1) glide = null;
     }
-    if (marker.visible) marker.material.opacity = 0.5 + 0.4 * Math.sin(performance.now() / 150);
     walkInput(dt);
-    doors.update(camera.position, dt);
   } else {
-    if (doors) doors.update(new THREE.Vector3(1e6, 1e6, 1e6), dt);   // puertas se cierran en la vista exterior
     if (orbitTween) {
       orbitTween.t = Math.min(1, orbitTween.t + dt / 0.7);
       const e = orbitTween.t * orbitTween.t * (3 - 2 * orbitTween.t);
@@ -336,8 +350,8 @@ function tick() {
 tick();
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
 window.__dbg = {
-  camera, stick, get box() { return [box.min.toArray(), box.max.toArray()]; }, get mode() { return mode; },
-  get doors() { return doors.puertas.map(d => ({ i: d.i, c: d.center.toArray().map(v => +v.toFixed(2)), n: d.n.toArray(), ang: +d.ang.toFixed(2), target: d.target })); },
+  camera, stick, get mode() { return mode; }, get libre() { return libre; },
+  get doors() { return doors.puertas.map(d => ({ i: d.i, c: d.center.toArray().map(v => +v.toFixed(2)), ang: +d.ang.toFixed(2) })); },
   setPos(x, y, z, yw) { camera.position.set(x, y, z); yaw = yw ?? yaw; pitch = 0; applyLook(); },
-  gotoDoor: (i) => saltarAPuerta(i),
+  gotoDoor: i => saltarAPuerta(i),
 };
