@@ -11,7 +11,8 @@ const MODEL_SCALE = 1 / 0.22698;
 const EYE = 1.6;            // altura de los ojos
 const VEL = 2.6;            // m/s con el joystick al máximo
 const VEL_LIBRE = 4.0;      // m/s en modo libre
-const MIRAR = 0.005;        // sensibilidad al arrastrar para mirar (rad/px)
+const MIRAR = 0.005;
+const MIRAR_PC = 0.0024;      // sensibilidad del mouse (rad/px)        // sensibilidad al arrastrar para mirar (rad/px)
 const $ = id => document.getElementById(id);
 const touch = matchMedia('(pointer:coarse)').matches;
 
@@ -72,7 +73,7 @@ cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf,
   model.traverse(o => { if (o.isMesh) for (const m of [].concat(o.material)) if (!m.transparent) m.side = THREE.DoubleSide; });   // paredes sólidas desde ambos lados
   scene.add(model);
   colliders.push(model);
-  doors = crearPuertas(model, scene, colliders, { abiertas: true });   // puertas siempre abiertas y sin colisión
+  doors = crearPuertas(model, scene, colliders, { abiertas: true, ocultarA: true });   // puertas siempre abiertas y sin colisión (las hojas mal giradas se ocultan)
   box = new THREE.Box3().setFromObject(model);
   size = box.getSize(new THREE.Vector3());
   center = box.getCenter(new THREE.Vector3());
@@ -81,7 +82,7 @@ cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf,
   ground.rotation.x = -Math.PI / 2; ground.position.set(center.x, box.min.y - 0.05, center.z);
   scene.add(ground);
   resetView();
-  hs = await crearHotspots({ scene, camera, dom, pick, toast, editable: EDITABLE, irA, onModal: v => { if (v) { stick.x = stick.y = 0; knob.style.transform = ''; } } });
+  hs = await crearHotspots({ scene, camera, dom, pick, toast, editable: EDITABLE, irA, getVista: () => mode === 'walk' ? { pos: camera.position.toArray(), yaw } : null, irVista, onModal: v => { if (v) { stick.x = stick.y = 0; knob.style.transform = ''; } } });
   $('load').style.display = 'none';
   let tris = 0;
   scene.traverse(o => { if (o.isMesh && o !== ground) tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; });
@@ -97,7 +98,10 @@ function resetView() {
   orbit.update();
 }
 $('reset').onclick = () => { glide = null; if (mode !== 'orbit') setMode('orbit'); else resetView(); };
-$('mode').onclick = () => setMode(mode === 'orbit' ? 'walk' : 'orbit');
+$('mode').onclick = () => {
+  setMode(mode === 'orbit' ? 'walk' : 'orbit');
+  if (mode === 'walk' && !touch && !hs?.editing) { try { dom.requestPointerLock?.()?.catch?.(() => {}); } catch (_) {} }   // PC: captura el mouse de una vez
+};
 $('libre').onclick = () => setLibre(!libre);
 
 // ---------- modo recorrido ----------
@@ -107,7 +111,15 @@ function groundAt(x, z, fromY) {
   return h ? h.point.y : null;
 }
 
+function irVista(l) {
+  if (!model) return;
+  if (mode !== 'walk') setMode('walk');
+  glide = null; feetTarget = null; vel.set(0, 0, 0);
+  camera.position.fromArray(l.pos); yaw = l.yaw || 0; pitch = 0; applyLook();
+  toast('📍 ' + l.nombre);
+}
 function spawn() {
+  if (hs?.lugares?.length) { const l = hs.lugares[0]; camera.position.fromArray(l.pos); yaw = l.yaw || 0; pitch = 0; applyLook(); return; }
   // busca un punto al aire libre (nada encima) sobre el piso exterior, lo más cerca posible del frente del terreno
   const half = size.x / 2;
   for (let z = box.max.z; z > center.z; z -= 1) {
@@ -147,14 +159,14 @@ function setMode(m) {
   orbit.enabled = m === 'orbit';
   const walk = m === 'walk';
   $('mode').textContent = walk ? 'Vista exterior' : 'Recorrido';
-  for (const id of ['doors', 'libre']) $(id).style.display = walk ? 'inline-block' : 'none';
-  $('joy').style.display = walk ? 'block' : 'none';
+  for (const id of ['lugares', 'libre']) $(id).style.display = walk ? 'inline-block' : 'none';
+  $('joy').style.display = walk && touch ? 'block' : 'none';
   $('vert').style.display = walk && libre ? 'flex' : 'none';
-  vel.set(0, 0, 0); stick.x = stick.y = 0; hs?.setWalk(walk);
+  vel.set(0, 0, 0); stick.x = stick.y = 0; hs?.setWalk(walk); $('menu-lug').style.display = 'none'; if (!walk) soltarMouse(); $('mira').style.display = 'none';
   if (walk) {
     camera.fov = 70; camera.updateProjectionMatrix();
     spawn();
-    toast(touch ? 'Joystick (abajo a la izquierda) para moverte · arrastra en el resto de la pantalla para mirar' : 'WASD para moverte · arrastra para mirar · Q/E suben y bajan en modo libre');
+    toast(touch ? 'Joystick (abajo a la izquierda) para moverte · arrastra en el resto de la pantalla para mirar' : 'Clic en la pantalla para mirar con el mouse · WASD mover · Shift correr · Esc suelta el mouse · Q/E suben/bajan en modo libre');
   } else if (prev === 'walk') resetView();
 }
 
@@ -182,7 +194,15 @@ function saltarAPuerta(i) {
   glideTo(x, gy + EYE, z, d.center);
   toast(`Puerta ${puertaIdx + 1} de ${list.length}`);
 }
-$('doors').onclick = () => saltarAPuerta();
+$('lugares').onclick = () => {
+  const mn = $('menu-lug');
+  if (mn.style.display === 'flex') { mn.style.display = 'none'; return; }
+  mn.innerHTML = '';
+  const ls = hs?.lugares || [];
+  if (!ls.length) mn.textContent = 'Aún no hay lugares guardados';
+  ls.forEach(l => { const b = document.createElement('button'); b.textContent = '📍 ' + l.nombre; b.onclick = () => { irVista(l); mn.style.display = 'none'; }; mn.appendChild(b); });
+  mn.style.display = 'flex';
+};
 
 // lleva la cámara frente a un punto (editor: "Ir al punto")
 function irA(p) {
@@ -233,6 +253,10 @@ dom.addEventListener('pointerdown', e => {
   try { dom.setPointerCapture(e.pointerId); } catch (_) {}
   if (role === 'move') { ponerStick(e.clientX, e.clientY); glide = null; }
   if (glide) glide.yawTo = null;
+  // PC: clic en el recorrido = captura el mouse (mirar moviéndolo, Esc para soltar)
+  if (e.pointerType === 'mouse' && e.button === 0 && mode === 'walk' && !hs?.editing && !document.pointerLockElement) {
+    try { dom.requestPointerLock?.()?.catch?.(() => {}); } catch (_) {}
+  }
 });
 dom.addEventListener('pointermove', e => {
   const p = ptrs.get(e.pointerId); if (!p) return;
@@ -240,6 +264,10 @@ dom.addEventListener('pointermove', e => {
   p.x = e.clientX; p.y = e.clientY;
   if (Math.hypot(p.x - p.sx, p.y - p.sy) > 8) p.moved = true;
   if (mode !== 'walk') return;
+  if (e.pointerType === 'mouse') {          // sin captura de mouse (p. ej. en el editor): arrastrar gira como en un juego
+    if (e.buttons && p.moved && !document.pointerLockElement) { yaw -= dx * MIRAR_PC; pitch = THREE.MathUtils.clamp(pitch - dy * MIRAR_PC, -1.4, 1.4); if (glide) glide.yawTo = null; applyLook(); }
+    return;
+  }
   if (p.role === 'move') { ponerStick(p.x, p.y); glide = null; }
   else if (p.moved) {
     // arrastrar = "agarrar" el panorama: el dedo a la derecha gira la vista a la izquierda
@@ -260,6 +288,20 @@ const endPtr = e => {
 dom.addEventListener('pointerup', endPtr);
 dom.addEventListener('pointercancel', endPtr);
 
+// mouse capturado: mirar moviéndolo
+const soltarMouse = () => { if (document.pointerLockElement) document.exitPointerLock(); };
+document.addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== dom || mode !== 'walk') return;
+  yaw -= e.movementX * MIRAR_PC; pitch = THREE.MathUtils.clamp(pitch - e.movementY * MIRAR_PC, -1.4, 1.4);
+  if (glide) glide.yawTo = null;
+  applyLook();
+});
+document.addEventListener('pointerlockchange', () => {
+  const on = document.pointerLockElement === dom;
+  $('mira').style.display = on ? 'block' : 'none';
+  if (!on && mode === 'walk' && !touch) toast('Clic en la pantalla para volver a mirar con el mouse');
+});
+
 // botones subir / bajar (modo libre)
 for (const [id, v] of [['up', 1], ['down', -1]]) {
   const b = $(id);
@@ -270,8 +312,10 @@ for (const [id, v] of [['up', 1], ['down', -1]]) {
 
 // teclado (PC)
 const keys = {};
-addEventListener('keydown', e => keys[e.code] = true);
+const escribiendo = () => ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+addEventListener('keydown', e => { if (escribiendo()) return; keys[e.code] = true; if (mode === 'walk' && /^(Arrow|Space)/.test(e.code)) e.preventDefault(); });
 addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
 
 // ---------- movimiento con colisiones ----------
 const RADIO = 0.32;
@@ -327,8 +371,10 @@ function moveBy(vx, vz) {
 
 function walkInput(dt) {
   let sx = stick.x, sy = stick.y;
-  sx += (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  sx += (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
   sy += (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+  const giro = (keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0);      // flechas ← → giran
+  if (giro) { yaw += giro * 1.8 * dt; applyLook(); if (glide) glide.yawTo = null; }
   const mag = Math.min(1, Math.hypot(sx, sy));
   if (mag > 0.01) glide = null;
   const dead = mag > 0.12 ? (mag - 0.12) / 0.88 : 0;  // zona muerta
@@ -397,5 +443,6 @@ window.__dbg = {
   },
   setPos(x, y, z, yw) { feetTarget = null; camera.position.set(x, y, z); yaw = yw ?? yaw; pitch = 0; applyLook(); },
   gotoDoor: i => saltarAPuerta(i),
+  doorsFull: () => doors.puertas.map(d => ({ i: d.i, c: d.center.toArray(), n: d.n.toArray(), base: d.base })),
   get hs() { return hs; },
 };

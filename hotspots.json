@@ -1,19 +1,65 @@
 {
-  "version": 1,
+  "version": 2,
   "puntos": [
     {
       "id": "demo-fachada",
       "titulo": "Fachada principal",
       "texto": "Punto de ejemplo. Aquí va el texto que acompaña a la imagen: historia del lugar, fecha, autor de la foto, etc.",
       "imagen": "prueba-1.jpg",
-      "pos": [0.0, 4.0, 10.05]
+      "pos": [
+        0.0,
+        4.0,
+        10.05
+      ]
     },
     {
       "id": "demo-interior",
       "titulo": "Fondo del pabellón",
       "texto": "Segundo punto de ejemplo, dentro del edificio. Se abre al tocar el ícono, o con el botón que aparece al acercarte.",
       "imagen": "prueba-2.jpg",
-      "pos": [0.0, 4.5, -8.9]
+      "pos": [
+        0.0,
+        4.5,
+        -8.9
+      ]
+    }
+  ],
+  "lugares": [
+    {
+      "nombre": "Entrada (planta baja)",
+      "pos": [
+        -3.2,
+        4.52,
+        0.5
+      ],
+      "yaw": 0
+    },
+    {
+      "nombre": "Segundo piso",
+      "pos": [
+        -3.2,
+        6.39,
+        8.4
+      ],
+      "yaw": 0
+    },
+    {
+      "nombre": "Pasillo exterior este",
+      "pos": [
+        4.03,
+        4.52,
+        2.31
+      ],
+      "yaw": 0
+    },
+    {
+      "nombre": "Afuera, frente al pabellón",
+      "pos": [
+        3.78,
+        1.96,
+        10.31
+      ],
+      "yaw": 0.49
     }
   ]
 }

@@ -23,22 +23,28 @@ function icono(color) {
 export async function crearHotspots(ctx) {
   const { scene, camera, dom, pick, toast, editable } = ctx;
   const texN = icono('#1f6fd1'), texS = icono('#e8590c');
-  let items = [], sel = null, placing = false, editing = false, walk = false, imagenes = [];
+  let items = [], lugares = [], sel = null, placing = false, editing = false, walk = false, imagenes = [];
   const sprites = new Map();
   const ray = new THREE.Raycaster();
   const _v = new THREE.Vector3();
 
   // ---------- datos ----------
   async function cargarArchivo() {
-    try { const r = await fetch('./hotspots.json', { cache: 'no-cache' }); if (r.ok) return (await r.json()).puntos || []; } catch (_) {}
-    return [];
+    try { const r = await fetch('./hotspots.json', { cache: 'no-cache' }); if (r.ok) { const j = await r.json(); return { puntos: j.puntos || [], lugares: j.lugares || [] }; } } catch (_) {}
+    return { puntos: [], lugares: [] };
   }
   try { const r = await fetch('./imagenes/lista.json'); if (r.ok) imagenes = await r.json(); } catch (_) {}
-  items = await cargarArchivo();
-  if (editable) { try { const l = JSON.parse(localStorage.getItem(CLAVE) || 'null'); if (l && l.length) items = l; } catch (_) {} }
+  { const a = await cargarArchivo(); items = a.puntos; lugares = a.lugares; }
+  if (editable) {   // borrador local del editor (formato nuevo {puntos,lugares}; antes era solo la lista de puntos)
+    try {
+      const l = JSON.parse(localStorage.getItem(CLAVE) || 'null');
+      if (Array.isArray(l) && l.length) items = l;
+      else if (l && (l.puntos?.length || l.lugares?.length)) { items = l.puntos || []; lugares = l.lugares || []; }
+    } catch (_) {}
+  }
   function guardar() {
     if (!editable) return;
-    try { localStorage.setItem(CLAVE, JSON.stringify(items)); }
+    try { localStorage.setItem(CLAVE, JSON.stringify({ puntos: items, lugares })); }
     catch (_) { toast('No pude guardar el borrador en el navegador (fotos muy pesadas). Exporta el JSON.'); }
   }
   const rutaImg = s => !s ? '' : (/^(data:|https?:|\.\/|\/)/.test(s) ? s : './imagenes/' + s);
@@ -100,6 +106,13 @@ export async function crearHotspots(ctx) {
   function pintarPanel() {
     const lista = $('ed-lista'); lista.innerHTML = '';
     items.forEach((it, n) => { const b = document.createElement('button'); b.textContent = `${n + 1}. ${it.titulo || '(sin título)'}`; b.className = it.id === sel ? 'on' : ''; b.onclick = () => select(it.id); lista.appendChild(b); });
+    const lg = $('ed-lugares'); lg.innerHTML = '';
+    lugares.forEach((l, n) => {
+      const f = document.createElement('div'); f.className = 'lug';
+      const a = document.createElement('button'); a.textContent = '📍 ' + l.nombre; a.onclick = () => ctx.irVista?.(l);
+      const x = document.createElement('button'); x.textContent = '✕'; x.onclick = () => { if (confirm('¿Eliminar el lugar "' + l.nombre + '"?')) { lugares.splice(n, 1); guardar(); pintarPanel(); } };
+      f.append(a, x); lg.appendChild(f);
+    });
     const it = cur(); $('ed-det').style.display = it ? 'block' : 'none';
     if (!it) return;
     $('ed-tit').value = it.titulo || ''; $('ed-txt').value = it.texto || '';
@@ -130,12 +143,17 @@ export async function crearHotspots(ctx) {
   $('ed-del').onclick = () => { const it = cur(); if (!it) return; if (!confirm('¿Eliminar este punto?')) return; items = items.filter(i => i !== it); sel = null; sync(); guardar(); pintarPanel(); };
   $('ed-ver').onclick = () => { const it = cur(); if (it) abrir(it); };
   $('ed-exp').onclick = () => {
-    const json = JSON.stringify({ version: 1, puntos: items }, null, 2);
+    const json = JSON.stringify({ version: 2, puntos: items, lugares }, null, 2);
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' })); a.download = 'hotspots.json'; a.click();
     navigator.clipboard?.writeText(json).catch(() => {});
     toast('Listo: bajé hotspots.json (y lo copié). Mándaselo a Claude o súbelo al repo.');
   };
-  $('ed-reset').onclick = async () => { if (!confirm('¿Descartar tu borrador y volver a los puntos publicados?')) return; localStorage.removeItem(CLAVE); items = await cargarArchivo(); sel = null; sync(); pintarPanel(); };
+  $('ed-reset').onclick = async () => { if (!confirm('¿Descartar tu borrador y volver a los puntos publicados?')) return; localStorage.removeItem(CLAVE); { const a = await cargarArchivo(); items = a.puntos; lugares = a.lugares; } sel = null; sync(); pintarPanel(); };
+  $('ed-lug').onclick = () => {
+    const v = ctx.getVista?.(); if (!v) { toast('Entra en "Recorrido" y párate donde quieras guardar el lugar'); return; }
+    const nombre = (prompt('Nombre del lugar (ej. Entrada, Segundo piso):') || '').trim(); if (!nombre) return;
+    lugares.push({ nombre, pos: v.pos.map(n => +n.toFixed(2)), yaw: +v.yaw.toFixed(3) }); guardar(); pintarPanel(); toast('Lugar guardado: ' + nombre);
+  };
   $('ed-x').onclick = () => setEditing(false);
   $('ed-min').onclick = () => { const m = $('ed').classList.toggle('min'); $('ed-min').textContent = m ? '▴' : '▾'; };
   const minimizar = v => { $('ed').classList.toggle('min', v); $('ed-min').textContent = v ? '▴' : '▾'; };
@@ -155,6 +173,7 @@ export async function crearHotspots(ctx) {
   if (editable) { $('edit').style.display = 'inline-block'; $('edit').onclick = () => setEditing(!editing); }
 
   // ---------- gestos (capturados antes que el resto) ----------
+  const xy = e => document.pointerLockElement ? { x: innerWidth / 2, y: innerHeight / 2 } : { x: e.clientX, y: e.clientY };
   let down = null, drag = null, nDown = 0;
   addEventListener('pointerdown', e => {
     if (e.target !== dom) return;
@@ -163,10 +182,10 @@ export async function crearHotspots(ctx) {
       const it = cur(), s = aPantalla(it.pos);
       if (Math.hypot(s.x - e.clientX, s.y - e.clientY) < HIT + 6) { drag = { id: e.pointerId }; e.stopImmediatePropagation(); e.preventDefault(); try { dom.setPointerCapture(e.pointerId); } catch (_) {} down = null; return; }
     }
-    down = nDown === 1 ? { x: e.clientX, y: e.clientY, t: e.timeStamp, id: e.pointerId } : null;
+    const q = xy(e); down = nDown === 1 ? { x: q.x, y: q.y, t: e.timeStamp, id: e.pointerId } : null;
   }, true);
   addEventListener('pointermove', e => {
-    if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 10) down = null;
+    if (down && !document.pointerLockElement && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 10) down = null;
     if (!drag || e.pointerId !== drag.id) return;
     const it = cur(); if (!it) return;
     ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera); ray.far = Infinity;
@@ -179,7 +198,7 @@ export async function crearHotspots(ctx) {
     if (drag && e.pointerId === drag.id) { drag = null; guardar(); return; }
     const d = down; down = null;
     if (!d || e.type === 'pointercancel' || e.timeStamp - d.t > 900) return;
-    const hit = bajoDedo(e.clientX, e.clientY);
+    const q = xy(e), hit = bajoDedo(q.x, q.y);
     if (hit) { editing ? select(hit.id) : abrir(hit); return; }
     if (editing && placing) {
       ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera); ray.far = Infinity;
@@ -193,6 +212,7 @@ export async function crearHotspots(ctx) {
 
   return {
     get items() { return items; },
+    get lugares() { return lugares; },
     setWalk(v) { walk = v; actualizarCerca(); },
     update(dt) {
       tVis += dt;

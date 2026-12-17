@@ -7,7 +7,7 @@ const TIPO_A = ['Group34', 'Group41', 'Group48', 'Group55'];
 const TIPO_B = ['Group62', 'Group71', 'Group113', 'Group121', 'Group89'];
 const ABIERTA = Math.PI * 0.5;
 
-export function crearPuertas(model, scene, colliders, { abiertas = false } = {}) {
+export function crearPuertas(model, scene, colliders, { abiertas = false, ocultarA = false } = {}) {
   model.updateMatrixWorld(true);
   const puertas = [];
   const add = (leaf, hinge) => {
@@ -38,6 +38,7 @@ export function crearPuertas(model, scene, colliders, { abiertas = false } = {})
       hinge = pb.getCenter(new THREE.Vector3());
     }
     add(g, hinge);
+    if (ocultarA) g.visible = false;     // las hojas tipo A quedan mal giradas en este modelo: se ocultan y el vano queda libre
   }
   for (const name of TIPO_B) {
     const g = model.getObjectByName(name); const leaf = g && g.children[1]; if (!leaf) continue;
