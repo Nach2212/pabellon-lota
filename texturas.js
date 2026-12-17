@@ -58,22 +58,72 @@ function plaster() {
 
 const isWhite = c => c.r > 0.98 && c.g > 0.98 && c.b > 0.98;
 
+// ---------- texturas fotográficas (carpeta texturas/) ----------
+// tile = metros que cubre una repetición de la imagen. Si una foto no se ve a escala, se cambia aquí.
+const FOTOS = {
+  tablas:   { file: 'texturas/tablas-verde.jpg',     tile: 0.9 },
+  piso:     { file: 'texturas/piso-interior.jpg',    tile: 1.4 },
+  lata:     { file: 'texturas/lata-techo.jpg',       tile: 1.6 },
+  ladrillo: { file: 'texturas/ladrillos.jpg',        tile: 0.8 },
+  pintura:  { file: 'texturas/pintura-exterior.jpg', tile: 2.0 },
+  calle:    { file: 'texturas/calle.jpg',            tile: 1.4 },
+};
+// Regla por nombre de material: w = textura en paredes/techos, f = textura en superficies horizontales (pisos).
+// Lo que no esté aquí usa las texturas procedurales de siempre.
+const REGLAS = [
+  [/Wood_Floor2/i,                  { w: 'tablas',   f: 'piso' }],
+  [/Wood_Veneer/i,                  { w: 'tablas',   f: 'piso' }],
+  [/Wood_Plastic/i,                 { w: 'tablas',   f: 'piso' }],
+  [/Stone_Flagstone/i,              { w: 'pintura',  f: 'calle' }],
+  [/Granite_Light_Gray_1/i,         { w: 'ladrillo', f: 'calle' }],
+  [/Granite_Brown/i,                { w: 'calle',    f: 'calle' }],
+  [/Corrug|Metal_Seamed/i,          { w: 'lata',     f: 'lata' }],
+];
+
+// Carga una imagen; si el hosting no sirve el .jpg (versión dentro de Claude), usa el respaldo <archivo>.b64.txt
+function cargarImagen(url) {
+  return new Promise((ok, fail) => {
+    const im = new Image();
+    im.onload = () => ok(im);
+    im.onerror = async () => {
+      try {
+        const r = await fetch(url + '.b64.txt'); if (!r.ok) throw 0;
+        const im2 = new Image(); im2.onload = () => ok(im2); im2.onerror = fail;
+        im2.src = 'data:image/jpeg;base64,' + (await r.text()).replace(/\s/g, '');
+      } catch (_) { fail(new Error('no se pudo cargar ' + url)); }
+    };
+    im.src = url;
+  });
+}
+const cacheFotos = new Map();
+export function crearFoto(nombre, tile) {
+  const f = FOTOS[nombre];
+  const t = new THREE.Texture();
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  t.repeat.set(1 / (tile ?? f.tile), 1 / (tile ?? f.tile));
+  if (!cacheFotos.has(nombre)) cacheFotos.set(nombre, cargarImagen(f.file).catch(() => null));
+  cacheFotos.get(nombre).then(img => { if (img) { t.image = img; t.needsUpdate = true; } });
+  return t;
+}
+
 function categoria(name) {
   if (/glass/i.test(name)) return 'glass';
   if (/wood|veneer/i.test(name)) return 'wood';
   if (/granite|stone|flagstone/i.test(name)) return 'stone';
-  if (/metal|alumin|corrug/i.test(name)) return 'metal';
+  if (/alumin/i.test(name)) return 'aluminio';
+  if (/metal|corrug/i.test(name)) return 'metal';
   return 'wall';
 }
 const CFG = {
   wood: { tile: 1.6, color: 0xb98a58 },
   stone: { tile: 2.2, color: 0xa8a49c },
   metal: { tile: 1.4, color: 0xa9aeb3 },
+  aluminio: { tile: 1, color: 0xc9ccd0 },
   wall: { tile: 3.0, color: 0xf1ede6 },
   glass: { tile: 1, color: 0x9fc4dc },
 };
 
-function boxUV(mesh, tile) {
+function boxUV(mesh) {   // UV en metros (cada textura ajusta su repetición con repeat)
   mesh.geometry = mesh.geometry.clone(); // la geometría puede estar compartida entre instancias
   const g = mesh.geometry;
   if (!g.attributes.normal) g.computeVertexNormals();
@@ -87,37 +137,75 @@ function boxUV(mesh, tile) {
     const ax = Math.abs(n.x), ay = Math.abs(n.y), az = Math.abs(n.z);
     let u, w;
     if (ay >= ax && ay >= az) { u = v.x; w = v.z; } else if (ax >= az) { u = v.z; w = v.y; } else { u = v.x; w = v.y; }
-    uv[2 * i] = u / tile; uv[2 * i + 1] = w / tile;
+    uv[2 * i] = u; uv[2 * i + 1] = w;
   }
   g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
 }
 
+// Separa los triángulos en dos grupos: caras horizontales hacia arriba (pisos) y el resto
+function dividirPisoPared(mesh) {
+  const g = mesh.geometry, pos = g.attributes.position;
+  const idx = g.index ? Array.from(g.index.array) : Array.from({ length: pos.count }, (_, i) => i);
+  const nm = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
+  const pared = [], piso = [];
+  for (let i = 0; i < idx.length; i += 3) {
+    a.fromBufferAttribute(pos, idx[i]); b.fromBufferAttribute(pos, idx[i + 1]); c.fromBufferAttribute(pos, idx[i + 2]);
+    n.subVectors(b, a).cross(c.sub(a)).applyMatrix3(nm).normalize();
+    (n.y > 0.85 ? piso : pared).push(idx[i], idx[i + 1], idx[i + 2]);
+  }
+  g.setIndex([...pared, ...piso]); g.clearGroups();
+  if (pared.length) g.addGroup(0, pared.length, 0);
+  if (piso.length) g.addGroup(pared.length, piso.length, 1);
+}
+
 export function texturizar(root) {
   root.updateMatrixWorld(true);
-  const T = { wood: wood(), stone: stone(), metal: corrugated(), wall: plaster() };
-  const hechos = new Set();
+  const proc = { wood: wood(), stone: stone(), metal: corrugated(), wall: plaster() };
+  for (const k in proc) proc[k].repeat.set(1 / CFG[k].tile, 1 / CFG[k].tile);
+  const fotos = {}; const foto = n => fotos[n] || (fotos[n] = crearFoto(n));
+  const hechos = new Set(), variantes = new Map();
+
+  const regla = nombre => REGLAS.find(([re]) => re.test(nombre))?.[1];
+  // material base -> material con una foto (se crea una vez por material y foto)
+  function conFoto(m, nombreFoto) {
+    const k = m.uuid + nombreFoto; if (variantes.has(k)) return variantes.get(k);
+    const mm = m.clone(); mm.map = foto(nombreFoto); mm.color.set(0xffffff); mm.roughness = 0.9; mm.metalness = 0; mm.needsUpdate = true;
+    variantes.set(k, mm); return mm;
+  }
+  function procedural(m) {
+    if (hechos.has(m)) return; hechos.add(m);
+    const c = categoria(m.name || '');
+    if (c === 'glass') {
+      m.transparent = true; m.opacity = 0.35; m.depthWrite = false; m.side = THREE.DoubleSide;
+      if (isWhite(m.color)) m.color.set(CFG.glass.color);
+      return;
+    }
+    if (c === 'aluminio') { m.map = null; if (isWhite(m.color)) m.color.set(CFG.aluminio.color); m.roughness = 0.45; m.metalness = 0.3; m.needsUpdate = true; return; }
+    m.map = proc[c];
+    if (isWhite(m.color)) {
+      let col = CFG[c].color;
+      if (/granite_brown/i.test(m.name)) col = 0x8a6a50;
+      else if (/light_gray/i.test(m.name)) col = 0xbdbdb8;
+      m.color.set(col);
+    }
+    m.roughness = c === 'metal' ? 0.5 : 0.9; m.metalness = c === 'metal' ? 0.15 : 0;
+    m.needsUpdate = true;
+  }
+
   root.traverse(o => {
     if (!o.isMesh) return;
     const mats = Array.isArray(o.material) ? o.material : [o.material];
-    const cat = categoria(mats[0].name || '');
-    if (cat !== 'glass') boxUV(o, CFG[cat].tile);
-    for (const m of mats) {
-      if (hechos.has(m)) continue; hechos.add(m);
-      const c = categoria(m.name || '');
-      if (c === 'glass') {
-        m.transparent = true; m.opacity = 0.35; m.depthWrite = false; m.side = THREE.DoubleSide;
-        if (isWhite(m.color)) m.color.set(CFG.glass.color);
-        continue;
-      }
-      m.map = T[c];
-      if (isWhite(m.color)) {
-        let col = CFG[c].color;
-        if (/granite_brown/i.test(m.name)) col = 0x8a6a50;
-        else if (/light_gray/i.test(m.name)) col = 0xbdbdb8;
-        m.color.set(col);
-      }
-      m.roughness = c === 'metal' ? 0.5 : 0.9; m.metalness = c === 'metal' ? 0.15 : 0;
-      m.needsUpdate = true;
+    if (categoria(mats[0].name || '') === 'glass') { mats.forEach(procedural); return; }
+    boxUV(o);
+    const r = mats.length === 1 ? regla(mats[0].name || '') : null;
+    if (r) {
+      dividirPisoPared(o);
+      o.material = [conFoto(mats[0], r.w), conFoto(mats[0], r.f ?? r.w)];
+      return;
     }
+    // material suelto con regla (mesh de varios materiales): se usa la textura de pared
+    const nuevos = mats.map(m => { const rr = regla(m.name || ''); if (rr) return conFoto(m, rr.w); procedural(m); return m; });
+    o.material = Array.isArray(o.material) ? nuevos : nuevos[0];
   });
 }
