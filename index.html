@@ -49,6 +49,7 @@
 <div id="ed"><h3>Editor de puntos <span><button id="ed-min" style="padding:4px 10px">▾</button> <button id="ed-x" style="padding:4px 10px">✕</button></span></h3>
  <div class="fila f1"><button id="ed-add">＋ Añadir punto</button><button id="ed-mira">En la mira</button><button id="ed-exp">Exportar</button></div>
  <div class="hint">Toca el modelo para colocar el punto. Para moverlo, arrastra el punto naranja sobre las superficies.</div>
+ <textarea id="ed-out" readonly style="display:none;height:90px"></textarea>
  <div id="ed-lista"></div>
  <div id="ed-det" style="display:none">
   <label>Título</label><input id="ed-tit" maxlength="80">
@@ -57,7 +58,7 @@
   <div class="fila"><label style="display:inline-flex;align-items:center"><input id="ed-file" type="file" accept="image/*" style="display:none"><span style="background:#e8e8e8;color:#14161a;border-radius:6px;padding:8px 11px;font:600 13px system-ui;cursor:pointer">Subir foto…</span></label><button id="ed-ver">Ver</button></div>
   <div class="fila"><button id="ed-arriba">▲ 10 cm</button><button id="ed-abajo">▼ 10 cm</button><button id="ed-ir">Ir al punto</button><button id="ed-del" class="rojo">Eliminar</button></div>
  </div>
- <div class="fila f2"><button id="ed-lug">＋ Guardar lugar actual</button></div>
+ <div class="fila f2"><input id="ed-lug-nom" maxlength="40" placeholder="Nombre del lugar" style="flex:1;margin:0"><button id="ed-lug">＋ Guardar lugar</button></div>
  <div id="ed-lugares"></div>
  <div class="fila"><button id="ed-reset" style="background:#555;color:#eee">Descartar borrador</button></div>
 </div>

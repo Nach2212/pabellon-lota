@@ -47,6 +47,16 @@ export async function crearHotspots(ctx) {
     try { localStorage.setItem(CLAVE, JSON.stringify({ puntos: items, lugares })); }
     catch (_) { toast('No pude guardar el borrador en el navegador (fotos muy pesadas). Exporta el JSON.'); }
   }
+  // Pone la imagen; si el hosting no sirve el .jpg (p. ej. la versión dentro de Claude), usa el respaldo <archivo>.b64.txt
+  function ponerImg(el, src) {
+    el.onerror = null; el.removeAttribute('src');
+    if (!src) return;
+    if (!/^data:/.test(src)) el.onerror = async () => {
+      el.onerror = null;
+      try { const r = await fetch(src + '.b64.txt'); if (r.ok) el.src = 'data:image/jpeg;base64,' + (await r.text()).replace(/\s/g, ''); } catch (_) {}
+    };
+    el.src = src;
+  }
   const rutaImg = s => !s ? '' : (/^(data:|https?:|\.\/|\/)/.test(s) ? s : './imagenes/' + s);
 
   // ---------- íconos 3D ----------
@@ -82,11 +92,11 @@ export async function crearHotspots(ctx) {
 
   // ---------- ventana con imagen ----------
   function abrir(it) {
-    $('hs-img').style.display = it.imagen ? 'block' : 'none'; $('hs-img').src = rutaImg(it.imagen);
+    $('hs-img').style.display = it.imagen ? 'block' : 'none'; ponerImg($('hs-img'), rutaImg(it.imagen));
     $('hs-tit').textContent = it.titulo || ''; $('hs-txt').textContent = it.texto || '';
     $('hs').style.display = 'flex'; ctx.onModal?.(true);
   }
-  function cerrar() { $('hs').style.display = 'none'; $('hs-img').src = ''; ctx.onModal?.(false); }
+  function cerrar() { $('hs').style.display = 'none'; ponerImg($('hs-img'), ''); ctx.onModal?.(false); }
   $('hs-x').onclick = cerrar; $('hs').addEventListener('pointerdown', e => { if (e.target === $('hs')) cerrar(); });
   addEventListener('keydown', e => { if (e.key === 'Escape') cerrar(); });
 
@@ -100,6 +110,14 @@ export async function crearHotspots(ctx) {
   }
 
   // ---------- editor ----------
+  // confirmación en dos toques (confirm() está bloqueado dentro de Claude)
+  function doble(btn, fn, texto = '¿Seguro?') {
+    const orig = btn.textContent; let t = null;
+    btn.onclick = () => {
+      if (t) { clearTimeout(t); t = null; btn.textContent = orig; fn(); return; }
+      btn.textContent = texto; t = setTimeout(() => { t = null; btn.textContent = orig; }, 3000);
+    };
+  }
   const nuevoId = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
   const cur = () => items.find(i => i.id === sel);
   function select(id) { sel = id; sync(); pintarPanel(); }
@@ -110,7 +128,7 @@ export async function crearHotspots(ctx) {
     lugares.forEach((l, n) => {
       const f = document.createElement('div'); f.className = 'lug';
       const a = document.createElement('button'); a.textContent = '📍 ' + l.nombre; a.onclick = () => ctx.irVista?.(l);
-      const x = document.createElement('button'); x.textContent = '✕'; x.onclick = () => { if (confirm('¿Eliminar el lugar "' + l.nombre + '"?')) { lugares.splice(n, 1); guardar(); pintarPanel(); } };
+      const x = document.createElement('button'); x.textContent = '✕'; doble(x, () => { lugares.splice(n, 1); guardar(); pintarPanel(); }, '¿Seguro?');
       f.append(a, x); lg.appendChild(f);
     });
     const it = cur(); $('ed-det').style.display = it ? 'block' : 'none';
@@ -118,7 +136,7 @@ export async function crearHotspots(ctx) {
     $('ed-tit').value = it.titulo || ''; $('ed-txt').value = it.texto || '';
     const s = $('ed-img'); s.innerHTML = '<option value="">(sin imagen)</option>' + imagenes.map(f => `<option value="${f}">${f}</option>`).join('') + (it.imagen && /^data:/.test(it.imagen) ? '<option value="__sub" selected>Foto subida</option>' : '');
     if (it.imagen && !/^data:/.test(it.imagen)) s.value = it.imagen;
-    $('ed-th').src = rutaImg(it.imagen); $('ed-th').style.display = it.imagen ? 'block' : 'none';
+    ponerImg($('ed-th'), rutaImg(it.imagen)); $('ed-th').style.display = it.imagen ? 'block' : 'none';
   }
   $('ed-tit').oninput = e => { const it = cur(); if (it) { it.titulo = e.target.value; guardar(); const b = $('ed-lista').children[items.indexOf(it)]; if (b) b.textContent = `${items.indexOf(it) + 1}. ${it.titulo || '(sin título)'}`; } };
   $('ed-txt').oninput = e => { const it = cur(); if (it) { it.texto = e.target.value; guardar(); } };
@@ -140,18 +158,19 @@ export async function crearHotspots(ctx) {
   $('ed-arriba').onclick = () => mover(0.1); $('ed-abajo').onclick = () => mover(-0.1);
   function mover(dy) { const it = cur(); if (!it) return; it.pos[1] += dy; sync(); guardar(); }
   $('ed-ir').onclick = () => { const it = cur(); if (it) ctx.irA?.(new THREE.Vector3().fromArray(it.pos)); };
-  $('ed-del').onclick = () => { const it = cur(); if (!it) return; if (!confirm('¿Eliminar este punto?')) return; items = items.filter(i => i !== it); sel = null; sync(); guardar(); pintarPanel(); };
+  doble($('ed-del'), () => { const it = cur(); if (!it) return; items = items.filter(i => i !== it); sel = null; sync(); guardar(); pintarPanel(); }, '¿Seguro? Toca otra vez');
   $('ed-ver').onclick = () => { const it = cur(); if (it) abrir(it); };
   $('ed-exp').onclick = () => {
     const json = JSON.stringify({ version: 2, puntos: items, lugares }, null, 2);
-    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' })); a.download = 'hotspots.json'; a.click();
-    navigator.clipboard?.writeText(json).catch(() => {});
-    toast('Listo: bajé hotspots.json (y lo copié). Mándaselo a Claude o súbelo al repo.');
+    try { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' })); a.download = 'hotspots.json'; a.click(); } catch (_) {}
+    const caja = $('ed-out'); caja.style.display = 'block'; caja.value = json; caja.select();
+    (navigator.clipboard?.writeText(json) || Promise.reject()).then(() => toast('Copiado al portapapeles ✔ (también quedó el texto abajo). Mándaselo a Claude.'), () => toast('Copia el texto de abajo (Ctrl+A, Ctrl+C) y mándaselo a Claude.'));
   };
-  $('ed-reset').onclick = async () => { if (!confirm('¿Descartar tu borrador y volver a los puntos publicados?')) return; localStorage.removeItem(CLAVE); { const a = await cargarArchivo(); items = a.puntos; lugares = a.lugares; } sel = null; sync(); pintarPanel(); };
+  doble($('ed-reset'), async () => { try { localStorage.removeItem(CLAVE); } catch (_) {} { const a = await cargarArchivo(); items = a.puntos; lugares = a.lugares; } sel = null; sync(); pintarPanel(); }, '¿Seguro? Toca otra vez');
   $('ed-lug').onclick = () => {
     const v = ctx.getVista?.(); if (!v) { toast('Entra en "Recorrido" y párate donde quieras guardar el lugar'); return; }
-    const nombre = (prompt('Nombre del lugar (ej. Entrada, Segundo piso):') || '').trim(); if (!nombre) return;
+    const nombre = $('ed-lug-nom').value.trim(); if (!nombre) { toast('Escribe un nombre para el lugar (ej. Entrada, Segundo piso)'); $('ed-lug-nom').focus(); return; }
+    $('ed-lug-nom').value = '';
     lugares.push({ nombre, pos: v.pos.map(n => +n.toFixed(2)), yaw: +v.yaw.toFixed(3) }); guardar(); pintarPanel(); toast('Lugar guardado: ' + nombre);
   };
   $('ed-x').onclick = () => setEditing(false);
