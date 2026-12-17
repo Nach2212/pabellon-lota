@@ -74,9 +74,9 @@ const REGLAS = [
   [/Wood_Floor2/i,                  { w: 'tablas',   f: 'piso' }],
   [/Wood_Veneer/i,                  { w: 'tablas',   f: 'piso' }],
   [/Wood_Plastic/i,                 { w: 'tablas',   f: 'piso' }],
-  [/Stone_Flagstone/i,              { w: 'pintura',  f: 'calle' }],
-  [/Granite_Light_Gray_1/i,         { w: 'ladrillo', f: 'calle' }],
-  [/Granite_Brown/i,                { w: 'calle',    f: 'calle' }],
+  [/Stone_Flagstone/i,              { w: 'pintura',  f: null }],
+  [/Granite_Light_Gray_1/i,         { w: 'ladrillo', f: null, piezas: true }],   // ladrillo solo en el muro grande; puertas y ventanas aparte
+  [/Granite_Brown/i,                { w: 'calle',    f: null }],                 // f: null = el suelo queda como antes (sin foto)
   [/Corrug|Metal_Seamed/i,          { w: 'lata',     f: 'lata' }],
 ];
 
@@ -142,21 +142,63 @@ function boxUV(mesh) {   // UV en metros (cada textura ajusta su repetición con
   g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
 }
 
-// Separa los triángulos en dos grupos: caras horizontales hacia arriba (pisos) y el resto
-function dividirPisoPared(mesh) {
+// Clasifica cada triángulo: 'f' = cara horizontal hacia arriba (piso), 'w' = pared.
+// Con piezas:true (material que el modelo usa a la vez en muros, puertas, ventanas, pilares y bordes),
+// las caras verticales se agrupan por plano y se mide cada trozo:
+//   muro alto y grande -> 'w' · rectángulo tipo puerta -> 'puerta' · tipo ventana -> 'ventana' · resto -> 'liso'
+export const PIEZAS_STATS = {};
+function clasificar(mesh, piezas) {
   const g = mesh.geometry, pos = g.attributes.position;
   const idx = g.index ? Array.from(g.index.array) : Array.from({ length: pos.count }, (_, i) => i);
-  const nm = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
-  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
-  const pared = [], piso = [];
-  for (let i = 0; i < idx.length; i += 3) {
-    a.fromBufferAttribute(pos, idx[i]); b.fromBufferAttribute(pos, idx[i + 1]); c.fromBufferAttribute(pos, idx[i + 2]);
-    n.subVectors(b, a).cross(c.sub(a)).applyMatrix3(nm).normalize();
-    (n.y > 0.85 ? piso : pared).push(idx[i], idx[i + 1], idx[i + 2]);
+  const N = idx.length / 3, M = mesh.matrixWorld, espejo = M.determinant() < 0;   // nodo espejado: el orden de los vértices se invierte
+  const P = []; const v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i).applyMatrix4(M); P.push(v.clone()); }
+  const clase = new Array(N), normales = [];
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  for (let t = 0; t < N; t++) {
+    const A = P[idx[3 * t]], B = P[idx[3 * t + 1]], C = P[idx[3 * t + 2]];
+    const n = a.subVectors(B, A).cross(b.subVectors(C, A)).clone();
+    const area = n.length() / 2; n.normalize(); if (espejo) n.negate(); normales.push([n, area]);
+    clase[t] = n.y > 0.85 ? 'f' : 'w';
   }
-  g.setIndex([...pared, ...piso]); g.clearGroups();
-  if (pared.length) g.addGroup(0, pared.length, 0);
-  if (piso.length) g.addGroup(pared.length, piso.length, 1);
+  if (!piezas) return { idx, clase };
+  // vértices soldados por posición (1 cm) y trozos coplanares conectados
+  const vid = new Map(), id = i => { const p = P[i], k = Math.round(p.x * 100) + ',' + Math.round(p.y * 100) + ',' + Math.round(p.z * 100); if (!vid.has(k)) vid.set(k, vid.size); return vid.get(k); };
+  const plano = t => { const [n] = normales[t], A = P[idx[3 * t]]; const s = Math.sign(n.x || n.z || 1);
+    return [Math.round(n.x * s * 20), Math.round(n.z * s * 20), Math.round(n.dot(A) * s * 50)].join(','); };
+  const grupos = new Map();   // plano+vértice -> triángulo representante
+  const par = Array.from({ length: N }, (_, i) => i), raiz = x => { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+  for (let t = 0; t < N; t++) {
+    if (clase[t] === 'f') continue;
+    const pk = plano(t);
+    for (let j = 0; j < 3; j++) { const k = pk + '|' + id(idx[3 * t + j]); if (grupos.has(k)) par[raiz(t)] = raiz(grupos.get(k)); else grupos.set(k, t); }
+  }
+  const trozos = new Map();
+  for (let t = 0; t < N; t++) {
+    if (clase[t] === 'f') continue;
+    const r = raiz(t); if (!trozos.has(r)) trozos.set(r, { box: new THREE.Box3(), area: 0, tris: [] });
+    const z = trozos.get(r); z.tris.push(t); z.area += normales[t][1];
+    for (let j = 0; j < 3; j++) z.box.expandByPoint(P[idx[3 * t + j]]);
+  }
+  for (const z of trozos.values()) {
+    const s = z.box.getSize(new THREE.Vector3()), alto = s.y, ancho = Math.hypot(s.x, s.z);
+    let c = 'liso';
+    const lleno = z.area / Math.max(ancho * alto, 1e-6);   // muro macizo ≈ 1; pilar + borde en el mismo plano ≈ poco
+    if (alto >= 3 && z.area >= 8 && lleno >= 0.6) c = 'w';
+    else if (ancho >= 0.6 && ancho <= 2.2 && alto >= 1.7 && alto <= 2.9) c = 'puerta';
+    else if (ancho >= 0.4 && ancho <= 2.2 && alto >= 0.4 && alto < 1.7) c = 'ventana';
+    PIEZAS_STATS[c] = (PIEZAS_STATS[c] || 0) + 1;
+    if (alto >= 3 && z.area >= 8) (PIEZAS_STATS.grandes ||= []).push([c, +ancho.toFixed(1), +alto.toFixed(1), +z.area.toFixed(1), +lleno.toFixed(2)]);
+    for (const t of z.tris) clase[t] = c;
+  }
+  return { idx, clase };
+}
+// Reordena los triángulos por clase y crea un grupo (material) por clase, en el orden dado
+function agrupar(mesh, { idx, clase }, orden) {
+  const g = mesh.geometry, listas = orden.map(() => []);
+  for (let t = 0; t < clase.length; t++) listas[orden.indexOf(clase[t])].push(idx[3 * t], idx[3 * t + 1], idx[3 * t + 2]);
+  g.setIndex(listas.flat()); g.clearGroups();
+  let ini = 0; listas.forEach((l, i) => { if (l.length) g.addGroup(ini, l.length, i); ini += l.length; });
 }
 
 export function texturizar(root) {
@@ -167,6 +209,10 @@ export function texturizar(root) {
   const hechos = new Set(), variantes = new Map();
 
   const regla = nombre => REGLAS.find(([re]) => re.test(nombre))?.[1];
+  // puertas: tablas verdes en vertical, algo más oscuras · ventanas: vidrio oscuro
+  const tablasV = crearFoto('tablas'); tablasV.rotation = Math.PI / 2;
+  const puerta = new THREE.MeshStandardMaterial({ name: 'puerta', map: tablasV, color: 0x9a9a9a, roughness: 0.85 });
+  const ventana = new THREE.MeshStandardMaterial({ name: 'ventana', color: 0x3b4954, roughness: 0.15, metalness: 0.2 });
   // material base -> material con una foto (se crea una vez por material y foto)
   function conFoto(m, nombreFoto) {
     const k = m.uuid + nombreFoto; if (variantes.has(k)) return variantes.get(k);
@@ -200,8 +246,10 @@ export function texturizar(root) {
     boxUV(o);
     const r = mats.length === 1 ? regla(mats[0].name || '') : null;
     if (r) {
-      dividirPisoPared(o);
-      o.material = [conFoto(mats[0], r.w), conFoto(mats[0], r.f ?? r.w)];
+      const orden = ['w', 'f', 'puerta', 'ventana', 'liso'];
+      agrupar(o, clasificar(o, r.piezas), orden);
+      const liso = mats[0].clone(); procedural(liso);
+      o.material = [conFoto(mats[0], r.w), r.f === null ? liso : conFoto(mats[0], r.f ?? r.w), puerta, ventana, liso];
       return;
     }
     // material suelto con regla (mesh de varios materiales): se usa la textura de pared

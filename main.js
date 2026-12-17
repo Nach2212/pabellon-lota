@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './libs/OrbitControls.js';
 import { GLTFLoader } from './libs/GLTFLoader.js';
-import { texturizar, crearFoto } from './texturas.js';
+import { texturizar } from './texturas.js';
 import { crearPuertas } from './puertas.js';
 import { crearHotspots } from './hotspots.js';
 
@@ -78,8 +78,7 @@ cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf,
   size = box.getSize(new THREE.Vector3());
   center = box.getCenter(new THREE.Vector3());
   // piso de referencia para que no flote en el vacío
-  const calle = crearFoto('calle', 1.4 / 600);   // el disco mide 600 m en UV 0..1: una repetición cada ~1,4 m
-  const ground = new THREE.Mesh(new THREE.CircleGeometry(300, 48), new THREE.MeshStandardMaterial({ map: calle, color: 0xcfcfcf, roughness: 1 }));
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(300, 48), new THREE.MeshBasicMaterial({ color: 0x8c9a78 }));
   ground.rotation.x = -Math.PI / 2; ground.position.set(center.x, box.min.y - 0.05, center.z);
   scene.add(ground);
   resetView();
