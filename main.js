@@ -3,6 +3,7 @@ import { OrbitControls } from './libs/OrbitControls.js';
 import { GLTFLoader } from './libs/GLTFLoader.js';
 import { texturizar } from './texturas.js';
 import { crearPuertas } from './puertas.js';
+import { crearHotspots } from './hotspots.js';
 
 // El GLB trae escala 0.227 en el nodo raíz; 1/0.227 devuelve las unidades originales (supuestas metros).
 // Si el pabellón se ve muy grande/chico, ajusta este número.
@@ -34,7 +35,8 @@ const orbit = new OrbitControls(camera, dom);
 orbit.enableDamping = true;
 orbit.minDistance = 0.5;
 
-let model, box, size, center, doors;
+let model, box, size, center, doors, hs;
+const EDITABLE = new URLSearchParams(location.search).has('editar');
 const colliders = [];
 let mode = 'orbit';
 let yaw = 0, pitch = 0;
@@ -62,11 +64,12 @@ async function cargarBuffer() {
   return buf.buffer;
 }
 
-cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf, '', ok, fail))).then(gltf => {
+cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf, '', ok, fail))).then(async gltf => {
   model = gltf.scene;
   model.scale.setScalar(MODEL_SCALE);
   model.updateMatrixWorld(true);
   texturizar(model);
+  model.traverse(o => { if (o.isMesh) for (const m of [].concat(o.material)) if (!m.transparent) m.side = THREE.DoubleSide; });   // paredes sólidas desde ambos lados
   scene.add(model);
   colliders.push(model);
   doors = crearPuertas(model, scene, colliders, { abiertas: true });   // puertas siempre abiertas y sin colisión
@@ -78,6 +81,7 @@ cargarBuffer().then(buf => new Promise((ok, fail) => new GLTFLoader().parse(buf,
   ground.rotation.x = -Math.PI / 2; ground.position.set(center.x, box.min.y - 0.05, center.z);
   scene.add(ground);
   resetView();
+  hs = await crearHotspots({ scene, camera, dom, pick, toast, editable: EDITABLE, irA, onModal: v => { if (v) { stick.x = stick.y = 0; knob.style.transform = ''; } } });
   $('load').style.display = 'none';
   let tris = 0;
   scene.traverse(o => { if (o.isMesh && o !== ground) tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; });
@@ -126,7 +130,7 @@ function spawn() {
 function applyLook() { camera.rotation.set(pitch, yaw, 0, 'YXZ'); }
 
 function setLibre(v) {
-  libre = v; vel.set(0, 0, 0);
+  libre = v; vel.set(0, 0, 0); feetTarget = null;
   $('libre').textContent = v ? 'Modo libre: sí' : 'Modo libre: no';
   $('libre').classList.toggle('on', v);
   $('vert').style.display = v && mode === 'walk' ? 'flex' : 'none';
@@ -139,14 +143,14 @@ function setLibre(v) {
 
 function setMode(m) {
   if (!model) return;
-  const prev = mode; mode = m; glide = null; orbitTween = null;
+  const prev = mode; mode = m; glide = null; orbitTween = null; feetTarget = null;
   orbit.enabled = m === 'orbit';
   const walk = m === 'walk';
   $('mode').textContent = walk ? 'Vista exterior' : 'Recorrido';
   for (const id of ['doors', 'libre']) $(id).style.display = walk ? 'inline-block' : 'none';
   $('joy').style.display = walk ? 'block' : 'none';
   $('vert').style.display = walk && libre ? 'flex' : 'none';
-  vel.set(0, 0, 0); stick.x = stick.y = 0;
+  vel.set(0, 0, 0); stick.x = stick.y = 0; hs?.setWalk(walk);
   if (walk) {
     camera.fov = 70; camera.updateProjectionMatrix();
     spawn();
@@ -180,6 +184,16 @@ function saltarAPuerta(i) {
 }
 $('doors').onclick = () => saltarAPuerta();
 
+// lleva la cámara frente a un punto (editor: "Ir al punto")
+function irA(p) {
+  if (mode === 'orbit') { focusOn(p); return; }
+  const dir = new THREE.Vector3().subVectors(camera.position, p); dir.y = 0;
+  if (dir.lengthSq() < 0.01) dir.set(0, 0, 1);
+  dir.normalize();
+  const x = p.x + dir.x * 2, z = p.z + dir.z * 2;
+  const gy = groundAt(x, z, p.y + 0.6) ?? (p.y - 0.5);
+  glide = null; glideTo(x, gy + EYE, z, p);
+}
 function focusOn(point) {
   const nd = Math.max(1.5, camera.position.distanceTo(point) * 0.4);
   const dir = camera.position.clone().sub(point).normalize();
@@ -261,41 +275,54 @@ addEventListener('keyup', e => keys[e.code] = false);
 
 // ---------- movimiento con colisiones ----------
 const RADIO = 0.32;
+const STEP = 0.5;            // escalón máximo que sube
+const DROP = 1.0;            // caída máxima
+const _up = new THREE.Vector3(0, 1, 0);
+let falla = '';
+let feetTarget = null;       // altura objetivo de los pies (se suaviza para que las escaleras no den saltos)
 const vel = new THREE.Vector3();
 const _o = new THREE.Vector3(), _d = new THREE.Vector3(), _n = new THREE.Vector3();
 
-function wallHit(dir, dist) {
-  const feet = camera.position.y - EYE;
+// Calcula el siguiente paso desde (px,feetY,pz) hacia (dx,dz) con deslizamiento en paredes.
+// Devuelve {x,y,z} (y = altura de los pies) o null si no se puede avanzar.
+function wallHit(px, feetY, pz, dir, dist) {
   let best = null;
-  for (const h of [0.45, 1.0, 1.5]) {
-    _o.set(camera.position.x, feet + h, camera.position.z);
+  for (const h of [0.5, 1.0, 1.5]) {
+    _o.set(px, feetY + h, pz);
     ray.set(_o, dir); ray.far = dist;
     const hit = pick(ray)[0];
     if (hit && hit.face && (!best || hit.distance < best.distance)) best = hit;
   }
   return best;
 }
-function moveBy(vx, vz) {
-  const len = Math.hypot(vx, vz); if (len < 1e-6) return;
-  if (libre) { camera.position.x += vx; camera.position.z += vz; return; }
+function paso(px, feetY, pz, vx, vz) {
+  const len = Math.hypot(vx, vz); if (len < 1e-6) return null;
   _d.set(vx / len, 0, vz / len);
   for (let i = 0; i < 2; i++) {
-    const hit = wallHit(_d, len + RADIO);
+    const hit = wallHit(px, feetY, pz, _d, len + RADIO);
     if (!hit) break;
     _n.copy(hit.face.normal).transformDirection(hit.object.matrixWorld); _n.y = 0;
-    if (_n.lengthSq() < 1e-6) return;
+    if (_n.lengthSq() < 1e-6) { falla = 'pared'; return null; }
     _n.normalize();
     const dot = _d.dot(_n);
     if (dot >= 0) break;
     _d.addScaledVector(_n, -dot);                    // desliza a lo largo de la pared
-    if (_d.lengthSq() < 1e-4) return;
+    if (_d.lengthSq() < 1e-4) { falla = 'pared'; return null; }
     _d.normalize();
   }
-  const nx = camera.position.x + _d.x * len, nz = camera.position.z + _d.z * len;
-  const feet = camera.position.y - EYE;
-  const g = groundAt(nx, nz, feet + 0.5);            // sube escalones de hasta 0.5 m
-  if (g === null || feet - g > 1.0) return;          // sin piso / caída muy grande
-  camera.position.set(nx, g + EYE, nz);
+  const nx = px + _d.x * len, nz = pz + _d.z * len;
+  const g = groundAt(nx, nz, feetY + STEP);          // sube escalones de hasta STEP m
+  if (g === null || feetY - g > DROP) { falla = g === null ? 'sin piso' : 'caída'; return null; }   // sin piso / caída muy grande
+  // cabeza libre: no entrar donde el techo queda a menos de la altura de los ojos
+  ray.set(_o.set(nx, g + 0.3, nz), _up); ray.far = EYE - 0.3 + 0.15;
+  if (pick(ray).length) { falla = 'techo'; return null; }
+  return { x: nx, y: g, z: nz };
+}
+function moveBy(vx, vz) {
+  if (Math.hypot(vx, vz) < 1e-6) return;
+  if (libre) { camera.position.x += vx; camera.position.z += vz; return; }
+  const r = paso(camera.position.x, camera.position.y - EYE, camera.position.z, vx, vz);
+  if (r) { camera.position.x = r.x; camera.position.z = r.z; feetTarget = r.y; }
 }
 
 function walkInput(dt) {
@@ -312,6 +339,11 @@ function walkInput(dt) {
   const k = 1 - Math.exp(-10 * dt);                   // aceleración suave
   vel.x += (tx - vel.x) * k; vel.z += (tz - vel.z) * k;
   if (Math.hypot(vel.x, vel.z) > 0.02) moveBy(vel.x * dt, vel.z * dt);
+  if (!libre && feetTarget !== null) {
+    const fy = camera.position.y - EYE, kk = 1 - Math.exp(-18 * dt);
+    camera.position.y = EYE + fy + (feetTarget - fy) * kk;
+    if (Math.abs(feetTarget - fy) < 0.002) feetTarget = null;
+  }
   if (libre) {
     const v = sube + (keys.KeyE || keys.Space ? 1 : 0) - (keys.KeyQ ? 1 : 0);
     camera.position.y += v * VEL_LIBRE * dt;
@@ -326,6 +358,7 @@ function tick() {
   const dt = Math.min(clock.getDelta(), 0.1);
   if (model && mode === 'walk') {
     if (glide) {
+      feetTarget = null;
       glide.t = Math.min(1, glide.t + dt / glide.dur);
       const e = glide.t * glide.t * (3 - 2 * glide.t);
       camera.position.lerpVectors(glide.from, glide.to, e);
@@ -343,6 +376,7 @@ function tick() {
     }
     orbit.update();
   }
+  hs?.update(dt);
   renderer.render(scene, camera);
   frames++; acc += dt;
   if (acc >= 1) { $('stats').textContent = `${Math.round(frames / acc)} fps` + (window.__info ? ` · ${window.__info.tris.toLocaleString('es-CL')} triángulos` : ''); frames = 0; acc = 0; }
@@ -352,6 +386,16 @@ addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; cam
 window.__dbg = {
   camera, stick, get mode() { return mode; }, get libre() { return libre; },
   get doors() { return doors.puertas.map(d => ({ i: d.i, c: d.center.toArray().map(v => +v.toFixed(2)), ang: +d.ang.toFixed(2) })); },
-  setPos(x, y, z, yw) { camera.position.set(x, y, z); yaw = yw ?? yaw; pitch = 0; applyLook(); },
+  paso, get falla() { return falla; }, groundAt, EYE, THREE, colliders, get box() { return { min: box.min.toArray(), max: box.max.toArray() }; },
+  pisos() {   // histograma de superficies horizontales (rejilla de 1 m)
+    const h = {}, R = new THREE.Raycaster();
+    for (let x = box.min.x; x < box.max.x; x += 1) for (let z = box.min.z; z < box.max.z; z += 1) {
+      R.set(new THREE.Vector3(x, box.max.y + 1, z), new THREE.Vector3(0, -1, 0)); R.far = Infinity;
+      for (const hit of R.intersectObjects(colliders, true)) { if (!hit.face || isGlass(hit.object)) continue; const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld); if (n.y > 0.7) { const k = Math.round(hit.point.y * 2) / 2; h[k] = (h[k] || 0) + 1; } }
+    }
+    return h;
+  },
+  setPos(x, y, z, yw) { feetTarget = null; camera.position.set(x, y, z); yaw = yw ?? yaw; pitch = 0; applyLook(); },
   gotoDoor: i => saltarAPuerta(i),
+  get hs() { return hs; },
 };

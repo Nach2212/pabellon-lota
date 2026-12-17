@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "puntos": [
+    {
+      "id": "demo-fachada",
+      "titulo": "Fachada principal",
+      "texto": "Punto de ejemplo. Aquí va el texto que acompaña a la imagen: historia del lugar, fecha, autor de la foto, etc.",
+      "imagen": "prueba-1.jpg",
+      "pos": [0.0, 4.0, 10.05]
+    },
+    {
+      "id": "demo-interior",
+      "titulo": "Fondo del pabellón",
+      "texto": "Segundo punto de ejemplo, dentro del edificio. Se abre al tocar el ícono, o con el botón que aparece al acercarte.",
+      "imagen": "prueba-2.jpg",
+      "pos": [0.0, 4.5, -8.9]
+    }
+  ]
+}
